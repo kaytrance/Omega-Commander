@@ -1,0 +1,933 @@
+//! Built-in file viewer (F3).
+//!
+//! Reads at most [`MAX_VIEW_BYTES`] from the start of the file on a background
+//! thread, so even multi-gigabyte files open instantly. Content is shown either
+//! as text (lossy UTF-8, line numbers, optional soft wrap) or as a hex dump.
+//! Both modes are virtualized with `ScrollArea::show_rows`: only the visible
+//! rows are laid out each frame, using precomputed row start offsets.
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use eframe::egui;
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Color32, FontId, Key, Modifiers, RichText, TextStyle};
+
+/// Maximum number of bytes read from a file for viewing.
+pub const MAX_VIEW_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bytes shown per hex dump row.
+pub const HEX_BYTES_PER_ROW: usize = 16;
+
+/// Number of leading bytes inspected by [`is_binary`].
+const BINARY_SAMPLE: usize = 64 * 1024;
+
+/// In no-wrap mode, rows longer than this many bytes are cut and end with "…".
+/// Laying out a multi-megabyte single line every frame would stall the UI.
+const NOWRAP_MAX_BYTES: usize = 4096;
+
+/// If the longest line is longer than this (in chars), the viewer starts in wrap mode.
+const AUTO_WRAP_CHARS: usize = 2000;
+
+const TAB_WIDTH: usize = 4;
+
+/// How the content is rendered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Text,
+    Hex,
+}
+
+/// File content prepared for display. Built off the UI thread.
+#[derive(Debug)]
+pub struct Loaded {
+    /// Raw bytes (at most `MAX_VIEW_BYTES`).
+    pub data: Vec<u8>,
+    /// Full size of the file on disk.
+    pub file_size: u64,
+    /// True when `data` holds only the start of the file.
+    pub truncated: bool,
+    /// Binary content detected (viewer starts in hex mode).
+    pub binary: bool,
+    /// Display text: lossy UTF-8, tabs expanded, `\r` removed, control chars replaced.
+    pub text: String,
+    /// Byte offset in `text` where each line starts.
+    pub line_starts: Vec<usize>,
+    /// Length of the longest line, in chars.
+    pub max_line_chars: usize,
+}
+
+/// Reads at most `limit` bytes from the start of `path`.
+/// Returns the bytes and the full file size.
+pub fn read_head(path: &Path, limit: usize) -> io::Result<(Vec<u8>, u64)> {
+    // Opening a FIFO blocks until a writer appears, and devices have no
+    // useful size, so only regular files are read.
+    let pre = std::fs::metadata(path)?;
+    if pre.is_dir() {
+        return Err(io::Error::other("is a directory"));
+    }
+    if !pre.is_file() {
+        return Err(io::Error::other("not a regular file (pipe, socket or device)"));
+    }
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(io::Error::other("is a directory"));
+    }
+    let file_size = meta.len();
+    let cap = (file_size.min(limit as u64)) as usize;
+    let mut data = Vec::with_capacity(cap);
+    // `take` keeps us bounded even when metadata lies (procfs, growing files).
+    file.take(limit as u64).read_to_end(&mut data)?;
+    let file_size = file_size.max(data.len() as u64);
+    Ok((data, file_size))
+}
+
+/// Heuristic binary detection on the first [`BINARY_SAMPLE`] bytes:
+/// any NUL byte, more than 10% invalid UTF-8, or more than 30% control
+/// characters (other than tab, newline, carriage return, form feed, escape).
+pub fn is_binary(data: &[u8]) -> bool {
+    let sample = &data[..data.len().min(BINARY_SAMPLE)];
+    if sample.is_empty() {
+        return false;
+    }
+    if sample.contains(&0) {
+        return true;
+    }
+    let mut invalid = 0usize;
+    let mut rest = sample;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(_) => break,
+            Err(e) => match e.error_len() {
+                Some(n) => {
+                    invalid += n;
+                    rest = &rest[e.valid_up_to() + n..];
+                }
+                // Incomplete sequence at the end: the sample cut a char in half.
+                None => break,
+            },
+        }
+    }
+    let control = sample
+        .iter()
+        .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b))
+        .count();
+    invalid * 10 > sample.len() || control * 10 > sample.len() * 3
+}
+
+/// Converts raw bytes to display text: lossy UTF-8, tabs expanded to the next
+/// multiple of [`TAB_WIDTH`] columns, `\r` dropped, other control chars shown as `.`.
+pub fn decode_text(data: &[u8]) -> String {
+    let lossy = String::from_utf8_lossy(data);
+    let mut out = String::with_capacity(lossy.len());
+    let mut col = 0usize;
+    for c in lossy.chars() {
+        match c {
+            '\n' => {
+                out.push('\n');
+                col = 0;
+            }
+            '\r' => {}
+            '\t' => {
+                let n = TAB_WIDTH - col % TAB_WIDTH;
+                out.extend(std::iter::repeat_n(' ', n));
+                col += n;
+            }
+            c if c.is_control() => {
+                out.push('.');
+                col += 1;
+            }
+            c => {
+                out.push(c);
+                col += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Byte offsets where lines start. A trailing newline does not open an extra
+/// empty line. Empty text has a single empty line.
+pub fn compute_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' && i + 1 < text.len() {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+/// End of the row starting at `starts[i]`, excluding a trailing newline.
+fn row_end(text: &str, starts: &[usize], i: usize) -> usize {
+    let mut end = starts.get(i + 1).copied().unwrap_or(text.len());
+    if end > starts[i] && text.as_bytes()[end - 1] == b'\n' {
+        end -= 1;
+    }
+    end
+}
+
+/// Text of row `i` (without the newline).
+fn row_text<'a>(text: &'a str, starts: &[usize], i: usize) -> &'a str {
+    &text[starts[i]..row_end(text, starts, i)]
+}
+
+/// Splits lines into visual rows of at most `cols` chars. Returns the byte
+/// offset where each visual row starts. Lines whose byte length fits in
+/// `cols` are not scanned, so this is cheap for ordinary text.
+pub fn wrap_row_starts(text: &str, line_starts: &[usize], cols: usize) -> Vec<usize> {
+    let cols = cols.max(1);
+    let mut rows = Vec::with_capacity(line_starts.len());
+    for i in 0..line_starts.len() {
+        let start = line_starts[i];
+        let end = row_end(text, line_starts, i);
+        rows.push(start);
+        if end - start <= cols {
+            continue;
+        }
+        for (n, (off, _)) in text[start..end].char_indices().enumerate() {
+            if n > 0 && n % cols == 0 {
+                rows.push(start + off);
+            }
+        }
+    }
+    rows
+}
+
+fn max_line_chars(text: &str, line_starts: &[usize]) -> usize {
+    (0..line_starts.len())
+        .map(|i| {
+            let s = row_text(text, line_starts, i);
+            // Byte length bounds char count; count chars only when it matters.
+            if s.len() <= AUTO_WRAP_CHARS { s.len().min(s.chars().count()) } else { s.chars().count() }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Number of hex rows needed for `len` bytes (at least one, for the empty file).
+pub fn hex_row_count(len: usize) -> usize {
+    len.div_ceil(HEX_BYTES_PER_ROW).max(1)
+}
+
+/// The three columns of a hex dump row starting at `offset`:
+/// offset (8 hex digits), hex bytes (two groups of 8), and ASCII (`.` for non-printables).
+/// The hex column is padded so the ASCII column lines up on a short last row.
+pub fn hex_line_parts(data: &[u8], offset: usize) -> (String, String, String) {
+    let start = offset.min(data.len());
+    let end = (offset + HEX_BYTES_PER_ROW).min(data.len());
+    let chunk = &data[start..end];
+    let off = format!("{offset:08X}");
+    let mut hex = String::with_capacity(HEX_BYTES_PER_ROW * 3 + 1);
+    for i in 0..HEX_BYTES_PER_ROW {
+        if i == HEX_BYTES_PER_ROW / 2 {
+            hex.push(' ');
+        }
+        match chunk.get(i) {
+            Some(b) => hex.push_str(&format!("{b:02X}")),
+            None => hex.push_str("  "),
+        }
+        if i + 1 < HEX_BYTES_PER_ROW {
+            hex.push(' ');
+        }
+    }
+    let ascii = chunk
+        .iter()
+        .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
+        .collect();
+    (off, hex, ascii)
+}
+
+/// One formatted hex dump row: `OFFSET  HEX  |ASCII|`.
+#[allow(dead_code)] // used by tests and kept as public API
+pub fn format_hex_line(data: &[u8], offset: usize) -> String {
+    let (off, hex, ascii) = hex_line_parts(data, offset);
+    format!("{off}  {hex}  |{ascii}|")
+}
+
+/// Human-readable byte size used in the viewer header.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
+}
+
+/// Reads and prepares a file for display. Blocking; the viewer calls it on a worker thread.
+pub fn load(path: &Path, limit: usize) -> Result<Loaded, String> {
+    let (data, file_size) = read_head(path, limit).map_err(|e| e.to_string())?;
+    let truncated = (data.len() as u64) < file_size;
+    let binary = is_binary(&data);
+    // Binary files go straight to hex; skip building a text view nobody asked for
+    // yet. It is built lazily if the user switches to text mode.
+    let (text, line_starts, max_chars) = if binary {
+        (String::new(), vec![0], 0)
+    } else {
+        prepare_text(&data)
+    };
+    Ok(Loaded { data, file_size, truncated, binary, text, line_starts, max_line_chars: max_chars })
+}
+
+fn prepare_text(data: &[u8]) -> (String, Vec<usize>, usize) {
+    let text = decode_text(data);
+    let starts = compute_line_starts(&text);
+    let max = max_line_chars(&text, &starts);
+    (text, starts, max)
+}
+
+enum State {
+    Loading(Receiver<Result<Loaded, String>>),
+    Ready(Box<Loaded>),
+    Failed(String),
+}
+
+/// The F3 viewer. Create with [`Viewer::open`], draw every frame with
+/// [`Viewer::show`] until it returns `false`.
+pub struct Viewer {
+    path: PathBuf,
+    state: State,
+    mode: ViewMode,
+    wrap: bool,
+    /// Text built lazily for binary files when switching to text mode.
+    text_ready: bool,
+    /// Visual row starts for wrap mode, and the column count they were built for.
+    wrap_rows: Vec<usize>,
+    wrap_cols: usize,
+    /// Pending scroll offset to apply next frame (keyboard navigation).
+    scroll_to: Option<f32>,
+    last_offset: f32,
+    last_view_height: f32,
+    last_content_height: f32,
+    reset_scroll: bool,
+}
+
+impl Viewer {
+    /// Starts loading `path` on a background thread and returns immediately.
+    pub fn open(path: &Path) -> Viewer {
+        let (tx, rx) = mpsc::channel();
+        let p = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("viewer-load".into())
+            .spawn(move || {
+                let _ = tx.send(load(&p, MAX_VIEW_BYTES));
+            })
+            .map(|_| ())
+            .unwrap_or_else(|e| eprintln!("viewer: cannot spawn loader thread: {e}"));
+        Self::with_state(path, State::Loading(rx))
+    }
+
+    /// Loads synchronously with a custom byte limit. Used by tests.
+    #[cfg(test)]
+    pub fn open_sync(path: &Path, limit: usize) -> Viewer {
+        let state = match load(path, limit) {
+            Ok(l) => State::Ready(Box::new(l)),
+            Err(e) => State::Failed(e),
+        };
+        let mut v = Self::with_state(path, State::Failed(String::new()));
+        v.set_state(state);
+        v
+    }
+
+    fn with_state(path: &Path, state: State) -> Viewer {
+        Viewer {
+            path: path.to_path_buf(),
+            state,
+            mode: ViewMode::Text,
+            wrap: false,
+            text_ready: false,
+            wrap_rows: Vec::new(),
+            wrap_cols: 0,
+            scroll_to: None,
+            last_offset: 0.0,
+            last_view_height: 0.0,
+            last_content_height: 0.0,
+            reset_scroll: true,
+        }
+    }
+
+    fn set_state(&mut self, state: State) {
+        if let State::Ready(l) = &state {
+            self.mode = if l.binary { ViewMode::Hex } else { ViewMode::Text };
+            self.text_ready = !l.binary;
+            self.wrap = l.max_line_chars > AUTO_WRAP_CHARS;
+        }
+        self.state = state;
+        self.wrap_cols = 0;
+        self.reset_scroll = true;
+    }
+
+    #[allow(dead_code)] // accessor used by tests
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[allow(dead_code)] // accessor used by tests
+    pub fn mode(&self) -> ViewMode {
+        self.mode
+    }
+
+    #[allow(dead_code)] // accessor used by tests
+    pub fn wrap(&self) -> bool {
+        self.wrap
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self.state, State::Loading(_))
+    }
+
+    /// Loaded content, if loading finished successfully.
+    pub fn loaded(&self) -> Option<&Loaded> {
+        match &self.state {
+            State::Ready(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)] // accessor used by tests
+    pub fn error(&self) -> Option<&str> {
+        match &self.state {
+            State::Failed(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// True when only the start of the file is shown.
+    pub fn is_truncated(&self) -> bool {
+        self.loaded().is_some_and(|l| l.truncated)
+    }
+
+    /// Switches between text and hex mode.
+    pub fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            ViewMode::Text => ViewMode::Hex,
+            ViewMode::Hex => ViewMode::Text,
+        };
+        if self.mode == ViewMode::Text {
+            self.ensure_text();
+        }
+        self.reset_scroll = true;
+    }
+
+    pub fn toggle_wrap(&mut self) {
+        self.wrap = !self.wrap;
+        self.wrap_cols = 0;
+        self.reset_scroll = true;
+    }
+
+    fn ensure_text(&mut self) {
+        if self.text_ready {
+            return;
+        }
+        if let State::Ready(l) = &mut self.state {
+            let (text, starts, max) = prepare_text(&l.data);
+            l.text = text;
+            l.line_starts = starts;
+            l.max_line_chars = max;
+            self.text_ready = true;
+            self.wrap_cols = 0;
+        }
+    }
+
+    /// Short status line, e.g. "showing first 8.0 MiB of 2.0 GiB".
+    pub fn status_text(&self) -> String {
+        match &self.state {
+            State::Loading(_) => "loading…".to_owned(),
+            State::Failed(e) => format!("error: {e}"),
+            State::Ready(l) => {
+                let lines = if self.mode == ViewMode::Text && self.text_ready {
+                    format!(", {} lines", l.line_starts.len())
+                } else {
+                    String::new()
+                };
+                if l.truncated {
+                    format!(
+                        "showing first {} of {}{lines}",
+                        human_size(l.data.len() as u64),
+                        human_size(l.file_size)
+                    )
+                } else {
+                    format!("{}{lines}", human_size(l.file_size))
+                }
+            }
+        }
+    }
+
+    fn poll(&mut self) {
+        if let State::Loading(rx) = &self.state {
+            let next = match rx.try_recv() {
+                Ok(Ok(l)) => Some(State::Ready(Box::new(l))),
+                Ok(Err(e)) => Some(State::Failed(e)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(State::Failed("loader thread stopped unexpectedly".into()))
+                }
+            };
+            if let Some(s) = next {
+                self.set_state(s);
+            }
+        }
+    }
+
+    /// Handles viewer keys. Returns false when the viewer should close.
+    /// Keys are consumed so the file panes underneath do not react to them.
+    fn handle_keys(&mut self, ui: &mut egui::Ui, row_h: f32) -> bool {
+        let mut open = true;
+        let mut toggle_mode = false;
+        let mut toggle_wrap = false;
+        let mut delta: Option<f32> = None;
+        let mut jump: Option<f32> = None;
+        let page = (self.last_view_height - row_h).max(row_h);
+        ui.input_mut(|i| {
+            for key in [Key::Escape, Key::F3, Key::Q] {
+                if i.consume_key(Modifiers::NONE, key) {
+                    open = false;
+                }
+            }
+            if i.consume_key(Modifiers::NONE, Key::F4) || i.consume_key(Modifiers::NONE, Key::H) {
+                toggle_mode = true;
+            }
+            if i.consume_key(Modifiers::NONE, Key::W) {
+                toggle_wrap = true;
+            }
+            if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                delta = Some(row_h);
+            }
+            if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                delta = Some(-row_h);
+            }
+            if i.consume_key(Modifiers::NONE, Key::PageDown) || i.consume_key(Modifiers::NONE, Key::Space) {
+                delta = Some(page);
+            }
+            if i.consume_key(Modifiers::NONE, Key::PageUp) {
+                delta = Some(-page);
+            }
+            if i.consume_key(Modifiers::NONE, Key::Home) {
+                jump = Some(0.0);
+            }
+            if i.consume_key(Modifiers::NONE, Key::End) {
+                jump = Some(f32::MAX);
+            }
+        });
+        if toggle_mode {
+            self.toggle_mode();
+        }
+        if toggle_wrap && self.mode == ViewMode::Text {
+            self.toggle_wrap();
+        }
+        let max = (self.last_content_height - self.last_view_height).max(0.0);
+        if let Some(d) = delta {
+            self.scroll_to = Some((self.last_offset + d).clamp(0.0, max));
+        }
+        if let Some(j) = jump {
+            self.scroll_to = Some(j.min(max));
+        }
+        open
+    }
+
+    /// Draws the viewer over the whole area of `ui` (call it instead of the
+    /// panes while the viewer is open). Returns false once the user closes it.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        self.poll();
+        if self.is_loading() {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+        let font_id = TextStyle::Monospace.resolve(ui.style());
+        let row_h = ui.text_style_height(&TextStyle::Monospace);
+        let mut open = self.handle_keys(ui, row_h);
+
+        egui::Panel::top("viewer_header").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(self.path.display().to_string()).strong());
+                ui.separator();
+                let status = self.status_text();
+                if self.is_truncated() {
+                    ui.label(RichText::new(status).color(ui.visuals().warn_fg_color));
+                } else {
+                    ui.label(status);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("✖ Close").clicked() {
+                        open = false;
+                    }
+                    let ready = self.loaded().is_some();
+                    let text_mode = self.mode == ViewMode::Text;
+                    if ui
+                        .add_enabled(ready && text_mode, egui::Button::selectable(self.wrap, "Wrap"))
+                        .clicked()
+                    {
+                        self.toggle_wrap();
+                    }
+                    if ui.add_enabled(ready, egui::Button::selectable(!text_mode, "Hex")).clicked()
+                        && text_mode
+                    {
+                        self.toggle_mode();
+                    }
+                    if ui.add_enabled(ready, egui::Button::selectable(text_mode, "Text")).clicked()
+                        && !text_mode
+                    {
+                        self.toggle_mode();
+                    }
+                });
+            });
+        });
+        egui::Panel::bottom("viewer_footer").show(ui, |ui| {
+            ui.label(
+                RichText::new(
+                    "Esc/F3/q close   F4/h text/hex   w wrap   ↑↓ PgUp PgDn Space Home End scroll",
+                )
+                .weak(),
+            );
+        });
+        egui::CentralPanel::default().show(ui, |ui| match &self.state {
+            State::Loading(_) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading…");
+                });
+            }
+            State::Failed(e) => {
+                let msg = format!("Cannot open {}: {e}", self.path.display());
+                ui.colored_label(ui.visuals().error_fg_color, msg);
+            }
+            State::Ready(_) => match self.mode {
+                ViewMode::Text => self.show_text(ui, &font_id, row_h),
+                ViewMode::Hex => self.show_hex(ui, &font_id, row_h),
+            },
+        });
+        open
+    }
+
+    fn scroll_area(&mut self, wrap: bool) -> egui::ScrollArea {
+        let base = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+        let mut area = base
+            .id_salt(("viewer_scroll", self.mode == ViewMode::Hex, wrap))
+            .auto_shrink([false, false]);
+        if self.reset_scroll {
+            self.reset_scroll = false;
+            self.scroll_to.get_or_insert(0.0);
+        }
+        if let Some(y) = self.scroll_to.take() {
+            area = area.vertical_scroll_offset(y);
+        }
+        area
+    }
+
+    fn remember_scroll<R>(&mut self, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+        self.last_offset = out.state.clamped_offset().y;
+        self.last_view_height = out.inner_rect.height();
+        self.last_content_height = out.content_size.y;
+    }
+
+    fn show_text(&mut self, ui: &mut egui::Ui, font_id: &FontId, row_h: f32) {
+        let fg = ui.visuals().text_color();
+        let weak = ui.visuals().weak_text_color();
+        let State::Ready(l) = &self.state else { return };
+        let digits = l.line_starts.len().to_string().len();
+        let gutter_chars = digits + 1;
+
+        if self.wrap {
+            let char_w = ui.ctx().fonts_mut(|f| f.glyph_width(font_id, '0')).max(1.0);
+            let avail = ui.available_width() - ui.spacing().scroll.bar_width - 4.0;
+            let cols = ((avail / char_w) as usize).saturating_sub(gutter_chars).max(8);
+            if cols != self.wrap_cols {
+                self.wrap_rows = wrap_row_starts(&l.text, &l.line_starts, cols);
+                self.wrap_cols = cols;
+            }
+        }
+        let wrap = self.wrap;
+        let area = self.scroll_area(wrap);
+        let State::Ready(l) = &self.state else { return };
+        let rows: &[usize] = if wrap { &self.wrap_rows } else { &l.line_starts };
+        let text = l.text.as_str();
+        let line_starts = l.line_starts.as_slice();
+
+        let out = area.show_rows(ui, row_h, rows.len(), |ui, range| {
+            for r in range {
+                let start = rows[r];
+                let mut s = row_text(text, rows, r);
+                let mut cut = false;
+                if !wrap && s.len() > NOWRAP_MAX_BYTES {
+                    s = &s[..s.floor_char_boundary(NOWRAP_MAX_BYTES)];
+                    cut = true;
+                }
+                // Line number only on the first visual row of a line.
+                let gutter = match line_starts.binary_search(&start) {
+                    Ok(line) => format!("{:>digits$} ", line + 1),
+                    Err(_) => " ".repeat(gutter_chars),
+                };
+                let mut job = LayoutJob::default();
+                job.append(&gutter, 0.0, fmt(font_id, weak));
+                job.append(s, 0.0, fmt(font_id, fg));
+                if cut {
+                    job.append("…", 0.0, fmt(font_id, weak));
+                }
+                ui.add(egui::Label::new(job).extend());
+            }
+        });
+        self.remember_scroll(&out);
+    }
+
+    fn show_hex(&mut self, ui: &mut egui::Ui, font_id: &FontId, row_h: f32) {
+        let fg = ui.visuals().text_color();
+        let weak = ui.visuals().weak_text_color();
+        let accent = ui.visuals().hyperlink_color;
+        let area = self.scroll_area(false);
+        let State::Ready(l) = &self.state else { return };
+        let data = l.data.as_slice();
+        let out = area.show_rows(ui, row_h, hex_row_count(data.len()), |ui, range| {
+            for r in range {
+                let (off, hex, ascii) = hex_line_parts(data, r * HEX_BYTES_PER_ROW);
+                let mut job = LayoutJob::default();
+                job.append(&off, 0.0, fmt(font_id, weak));
+                job.append(&hex, 16.0, fmt(font_id, fg));
+                job.append(&ascii, 16.0, fmt(font_id, accent));
+                ui.add(egui::Label::new(job).extend());
+            }
+        });
+        self.remember_scroll(&out);
+    }
+}
+
+fn fmt(font_id: &FontId, color: Color32) -> TextFormat {
+    TextFormat { font_id: font_id.clone(), color, ..Default::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_file(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        File::create(&p).unwrap().write_all(data).unwrap();
+        p
+    }
+
+    #[test]
+    fn binary_detection() {
+        assert!(!is_binary(b""));
+        assert!(!is_binary(b"hello\nworld\n"));
+        assert!(!is_binary("Привет, мир! ünïcödé\t\r\n".as_bytes()));
+        assert!(!is_binary(b"\x1b[31mred\x1b[0m\n"));
+        assert!(is_binary(b"abc\0def"));
+        assert!(is_binary(&[0xff, 0xfe, 0xfd, 0xfc, 0x80, 0x81, b'a', b'b']));
+        assert!(is_binary(&[1, 2, 3, 4, 5, 6, b'a', b'b']));
+        // A few stray invalid bytes in mostly-text content stay text.
+        let mut mostly = b"plain text line\n".repeat(50);
+        mostly.push(0xff);
+        assert!(!is_binary(&mostly));
+    }
+
+    #[test]
+    fn binary_detection_ignores_cut_utf8_at_sample_end() {
+        // Multi-byte char split by the sample/limit boundary is not "invalid".
+        let s = "ж".repeat(10);
+        let bytes = &s.as_bytes()[..s.len() - 1];
+        assert!(!is_binary(bytes));
+    }
+
+    #[test]
+    fn hex_line_full_row() {
+        let data: Vec<u8> = (0x41..0x51).collect(); // 'A'..='P'
+        assert_eq!(
+            format_hex_line(&data, 0),
+            "00000000  41 42 43 44 45 46 47 48  49 4A 4B 4C 4D 4E 4F 50  |ABCDEFGHIJKLMNOP|"
+        );
+    }
+
+    #[test]
+    fn hex_line_partial_row_and_nonprintable() {
+        let mut data = vec![0u8; 16];
+        data.extend_from_slice(&[b'h', b'i', 0x00, 0x7f, b' ']);
+        let line = format_hex_line(&data, 16);
+        assert_eq!(
+            line,
+            "00000010  68 69 00 7F 20                                    |hi.. |"
+        );
+        // ASCII column aligns with a full row.
+        let full = format_hex_line(&data, 0);
+        assert_eq!(line.find('|'), full.find('|'));
+    }
+
+    #[test]
+    fn hex_row_counts() {
+        assert_eq!(hex_row_count(0), 1);
+        assert_eq!(hex_row_count(1), 1);
+        assert_eq!(hex_row_count(16), 1);
+        assert_eq!(hex_row_count(17), 2);
+        assert_eq!(hex_line_parts(&[], 0).1.trim(), "");
+    }
+
+    #[test]
+    fn decode_expands_tabs_and_strips_cr() {
+        assert_eq!(decode_text(b"a\tb\r\n\tc"), "a   b\n    c");
+        assert_eq!(decode_text(b"ab\x07c"), "ab.c");
+        assert_eq!(decode_text(&[b'a', 0xff, b'b']), "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn line_starts_basic() {
+        assert_eq!(compute_line_starts(""), vec![0]);
+        assert_eq!(compute_line_starts("abc"), vec![0]);
+        assert_eq!(compute_line_starts("abc\n"), vec![0]);
+        assert_eq!(compute_line_starts("a\nbc\n\nd"), vec![0, 2, 5, 6]);
+        let t = "a\nbc\n\nd";
+        let s = compute_line_starts(t);
+        let rows: Vec<&str> = (0..s.len()).map(|i| row_text(t, &s, i)).collect();
+        assert_eq!(rows, vec!["a", "bc", "", "d"]);
+    }
+
+    #[test]
+    fn wrapping_by_chars() {
+        let t = "abcdefghij\nxy\n";
+        let ls = compute_line_starts(t);
+        let rows = wrap_row_starts(t, &ls, 4);
+        let texts: Vec<&str> = (0..rows.len()).map(|i| row_text(t, &rows, i)).collect();
+        assert_eq!(texts, vec!["abcd", "efgh", "ij", "xy"]);
+        // Exact multiple does not produce an empty trailing row.
+        let t2 = "abcdefgh";
+        let rows2 = wrap_row_starts(t2, &compute_line_starts(t2), 4);
+        assert_eq!(rows2, vec![0, 4]);
+    }
+
+    #[test]
+    fn wrapping_counts_chars_not_bytes() {
+        // 6 Cyrillic chars = 12 bytes; fits in 6 columns as one row.
+        let t = "привет\nмир мир мир";
+        let ls = compute_line_starts(t);
+        let rows = wrap_row_starts(t, &ls, 6);
+        let texts: Vec<&str> = (0..rows.len()).map(|i| row_text(t, &rows, i)).collect();
+        assert_eq!(texts, vec!["привет", "мир ми", "р мир"]);
+    }
+
+    #[test]
+    fn read_head_is_bounded_and_reports_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_file(dir.path(), "big.txt", &b"0123456789\n".repeat(1000));
+        let (data, size) = read_head(&p, 100).unwrap();
+        assert_eq!(data.len(), 100);
+        assert_eq!(size, 11_000);
+
+        let l = load(&p, 100).unwrap();
+        assert!(l.truncated);
+        assert!(!l.binary);
+        assert_eq!(l.file_size, 11_000);
+
+        let full = load(&p, MAX_VIEW_BYTES).unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.line_starts.len(), 1000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_head_refuses_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&p)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return; // no mkfifo on this system
+        }
+        // Would block forever in File::open if the FIFO were opened.
+        assert!(read_head(&p, 100).is_err());
+    }
+
+    #[test]
+    fn sparse_huge_file_reads_only_limit() {
+        // A 3 GiB sparse file: must not be read in full.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("huge.bin");
+        let f = File::create(&p).unwrap();
+        f.set_len(3 * 1024 * 1024 * 1024).unwrap();
+        let v = Viewer::open_sync(&p, 4096);
+        let l = v.loaded().unwrap();
+        assert_eq!(l.data.len(), 4096);
+        assert!(v.is_truncated());
+        assert!(l.binary); // all zero bytes
+        assert_eq!(v.mode(), ViewMode::Hex);
+        let status = v.status_text();
+        assert!(status.contains("showing first 4.0 KiB of 3.0 GiB"), "{status}");
+    }
+
+    #[test]
+    fn viewer_modes_and_toggles() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_file(dir.path(), "a.rs", b"fn main() {}\n");
+        let mut v = Viewer::open_sync(&p, MAX_VIEW_BYTES);
+        assert_eq!(v.mode(), ViewMode::Text);
+        assert!(!v.is_truncated());
+        assert!(!v.wrap());
+        v.toggle_mode();
+        assert_eq!(v.mode(), ViewMode::Hex);
+        v.toggle_mode();
+        assert_eq!(v.mode(), ViewMode::Text);
+        v.toggle_wrap();
+        assert!(v.wrap());
+        assert!(v.status_text().contains("1 lines"));
+    }
+
+    #[test]
+    fn binary_file_builds_text_lazily() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_file(dir.path(), "x.bin", b"ab\0cd\nef");
+        let mut v = Viewer::open_sync(&p, MAX_VIEW_BYTES);
+        assert_eq!(v.mode(), ViewMode::Hex);
+        assert!(v.loaded().unwrap().text.is_empty());
+        v.toggle_mode();
+        assert_eq!(v.mode(), ViewMode::Text);
+        assert_eq!(v.loaded().unwrap().text, "ab.cd\nef");
+        assert_eq!(v.loaded().unwrap().line_starts, vec![0, 6]);
+    }
+
+    #[test]
+    fn long_single_line_auto_wraps() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_file(dir.path(), "min.js", &b"x".repeat(AUTO_WRAP_CHARS + 1));
+        let v = Viewer::open_sync(&p, MAX_VIEW_BYTES);
+        assert!(v.wrap());
+    }
+
+    #[test]
+    fn errors_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = Viewer::open_sync(&dir.path().join("missing"), MAX_VIEW_BYTES);
+        assert!(v.error().is_some());
+        let v = Viewer::open_sync(dir.path(), MAX_VIEW_BYTES);
+        assert!(v.error().unwrap().contains("directory"));
+    }
+
+    #[test]
+    fn background_open_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_file(dir.path(), "t.txt", b"one\ntwo\n");
+        let mut v = Viewer::open(&p);
+        for _ in 0..200 {
+            v.poll();
+            if !v.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(v.loaded().unwrap().line_starts.len(), 2);
+    }
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1536), "1.5 KiB");
+        assert_eq!(human_size(8 * 1024 * 1024), "8.0 MiB");
+    }
+}
