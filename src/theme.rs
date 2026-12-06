@@ -1,4 +1,4 @@
-//! Colors: pywal palettes mapped onto egui `Visuals`, plus per-pane colors.
+//! Terminal palettes mapped onto egui `Visuals`, plus per-pane colors.
 //!
 //! pywal writes `~/.cache/wal/colors.json` (and a plain `colors` file with one
 //! `#rrggbb` per line). Palettes from wallpapers are often low-contrast, so every
@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use eframe::egui::{self, Color32, Stroke};
+use serde::{Deserialize, Serialize};
+
+mod presets;
+
+pub use presets::{PaletteSource, THEMES, WAL_THEME};
 
 /// A 16-color terminal palette plus the special colors pywal emits.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,6 +21,78 @@ pub struct Palette {
     pub foreground: Color32,
     pub cursor: Color32,
     pub colors: [Color32; 16],
+}
+
+/// Top-level config keys for a terminal-style custom palette.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CustomColors {
+    background: Option<String>,
+    foreground: Option<String>,
+    cursor: Option<String>,
+    color0: Option<String>,
+    color1: Option<String>,
+    color2: Option<String>,
+    color3: Option<String>,
+    color4: Option<String>,
+    color5: Option<String>,
+    color6: Option<String>,
+    color7: Option<String>,
+    color8: Option<String>,
+    color9: Option<String>,
+    color10: Option<String>,
+    color11: Option<String>,
+    color12: Option<String>,
+    color13: Option<String>,
+    color14: Option<String>,
+    color15: Option<String>,
+}
+
+impl CustomColors {
+    pub fn palette(&self) -> Result<Palette, String> {
+        let parse = |key: &str, value: &str| {
+            parse_hex(value).ok_or_else(|| format!("{key} needs a hex color such as \"#282a36\"."))
+        };
+        let mut colors = [Color32::BLACK; 16];
+        let values = [
+            &self.color0,
+            &self.color1,
+            &self.color2,
+            &self.color3,
+            &self.color4,
+            &self.color5,
+            &self.color6,
+            &self.color7,
+            &self.color8,
+            &self.color9,
+            &self.color10,
+            &self.color11,
+            &self.color12,
+            &self.color13,
+            &self.color14,
+            &self.color15,
+        ];
+        for (i, (slot, value)) in colors.iter_mut().zip(values).enumerate() {
+            let key = format!("color{i}");
+            let value = value
+                .as_deref()
+                .ok_or_else(|| format!("{key} is missing."))?;
+            *slot = parse(&key, value)?;
+        }
+        let special = |key, value: &Option<String>, default| match value {
+            Some(value) => parse(key, value),
+            None => Ok(default),
+        };
+        let background = special("background", &self.background, colors[0])?;
+        let foreground = special("foreground", &self.foreground, colors[15])?;
+        let cursor = special("cursor", &self.cursor, foreground)?;
+        Ok(Palette {
+            background,
+            foreground,
+            cursor,
+            colors,
+        })
+    }
 }
 
 /// Colors the file panes draw with. Every `*_fg` / text color meets a minimum
@@ -298,7 +375,7 @@ fn distinct(candidates: &[Color32], avoid: &[Color32], min_dist: f32, fallback: 
 // egui mapping
 // ---------------------------------------------------------------------------
 
-/// egui visuals for a wal palette, or egui's stock dark/light visuals when
+/// egui visuals for a terminal palette, or egui's stock dark/light visuals when
 /// `p` is `None`. Dark vs light follows the palette background, not `system_dark`.
 pub fn visuals(p: Option<&Palette>, system_dark: bool) -> egui::Visuals {
     let Some(p) = p else {

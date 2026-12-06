@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::entries::SortMode;
+use crate::theme::CustomColors;
 
 const APP_DIR: &str = "omegacommander";
 const CONFIG_FILE: &str = "config.toml";
@@ -53,6 +54,9 @@ pub struct Config {
     /// Unset means egui's bundled Hack.
     pub ui_font: Option<String>,
     pub font_size: f32,
+    pub ui_theme: String,
+    #[serde(flatten)]
+    pub ui_colors: CustomColors,
     /// Overrides the default `~/.cache/wal/colors.json`.
     pub wal_colors_path: Option<String>,
     pub confirm_delete: bool,
@@ -97,6 +101,8 @@ impl Default for Config {
             font_path: None,
             ui_font: None,
             font_size: 14.0,
+            ui_theme: "wal".to_string(),
+            ui_colors: CustomColors::default(),
             wal_colors_path: None,
             confirm_delete: true,
             confirm_overwrite: true,
@@ -267,6 +273,7 @@ mod tests {
         assert!(c.terminal.is_none());
         assert!(c.font_path.is_none());
         assert_eq!(c.font_size, 14.0);
+        assert_eq!(c.ui_theme, "wal");
         assert!(c.wal_colors_path.is_none());
         assert!(c.confirm_delete);
         assert!(c.confirm_overwrite);
@@ -319,6 +326,36 @@ mod tests {
         let path = dir.path().join("config.toml");
         Config::default().save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn custom_colors_survive_saving_a_preset() {
+        use std::fmt::Write as _;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut input = String::from("ui_theme = \"custom\"\nbackground = \"#abcdef\"\n");
+        for i in 0..16 {
+            writeln!(input, "color{i} = \"#{i:06x}\"").unwrap();
+        }
+        fs::write(&path, input).unwrap();
+        let mut config = Config::load_from(&path).unwrap();
+        let palette = config.ui_colors.palette().unwrap();
+        assert_eq!(
+            palette.background,
+            crate::theme::parse_hex("#abcdef").unwrap()
+        );
+        assert_eq!(palette.foreground, palette.colors[15]);
+        assert_eq!(palette.cursor, palette.foreground);
+        for (i, color) in palette.colors.iter().enumerate() {
+            assert_eq!(color.b(), i as u8);
+        }
+
+        config.ui_theme = "dracula".into();
+        config.save_to(&path).unwrap();
+        let saved = Config::load_from(&path).unwrap();
+        assert_eq!(saved.ui_theme, "dracula");
+        assert_eq!(saved.ui_colors.palette().unwrap(), palette);
     }
 
     #[test]
