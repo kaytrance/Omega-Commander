@@ -29,8 +29,8 @@ source=(
     "$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
     "$pkgname.desktop"
 )
-# Run updpkgsums once the release tag is public.
-sha256sums=()
+sha256sums=('bd598fbcd2ee2bb36e2c2c8c0916ed96be54b5847685bd65ba261978ae60d01e'
+            '45eb2ee2b9e5e7d45a37d8582808d2f1030bc26937ffeb114169da527c6b4057')
 
 prepare() {
     cd "Omega-Commander-$pkgver"

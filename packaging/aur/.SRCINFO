@@ -23,5 +23,7 @@ pkgbase = omegacommander
 	optdepends = vulkan-icd-loader: Vulkan rendering with a compatible Vulkan driver
 	source = omegacommander-0.1.0.tar.gz::https://github.com/kaytrance/Omega-Commander/archive/refs/tags/v0.1.0.tar.gz
 	source = omegacommander.desktop
+	sha256sums = bd598fbcd2ee2bb36e2c2c8c0916ed96be54b5847685bd65ba261978ae60d01e
+	sha256sums = 45eb2ee2b9e5e7d45a37d8582808d2f1030bc26937ffeb114169da527c6b4057
 
 pkgname = omegacommander
