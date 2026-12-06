@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OmegaCommander
+Comment=Manage files in two panes
+Exec=omegacommander
+Icon=system-file-manager
+Terminal=false
+StartupWMClass=omegacommander
+Categories=System;FileTools;FileManager;

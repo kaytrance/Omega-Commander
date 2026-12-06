@@ -304,14 +304,15 @@ fn looks_like_font(bytes: &[u8]) -> bool {
     )
 }
 
-/// Whether egui can render text with this font. egui panics on a font it
-/// cannot parse or scale, and it does so on the first frame, which would
-/// kill the app at startup. So the font is tried on a throwaway context
-/// first, with the panic caught.
+/// Tries the font in a throwaway context before installing it in the app.
+/// egui can skip an invalid font and render placeholders, so also check
+/// that it found usable characters in the configured font.
 fn font_is_usable(bytes: &[u8]) -> bool {
     let mut defs = FontDefinitions::empty();
-    defs.font_data
-        .insert("probe".to_owned(), Arc::new(FontData::from_owned(bytes.to_vec())));
+    defs.font_data.insert(
+        "probe".to_owned(),
+        Arc::new(FontData::from_owned(bytes.to_vec())),
+    );
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         defs.families.insert(family, vec!["probe".to_owned()]);
     }
@@ -324,8 +325,9 @@ fn font_is_usable(bytes: &[u8]) -> bool {
         });
         // epaint panics when undelivered texture updates are dropped.
         out.textures_delta.clear();
+        ctx.fonts_mut(|fonts| !fonts.characters(&FontFamily::Proportional).is_empty())
     }))
-    .is_ok()
+    .unwrap_or(false)
 }
 
 /// Reads and checks a font file. Problems go to stderr.
