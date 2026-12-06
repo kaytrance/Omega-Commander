@@ -18,7 +18,7 @@ use crate::icons;
 use crate::launch;
 use crate::ops::{self, ConflictChoice, ConflictPolicy, FindMessage, FindQuery, OpHandle, OpMessage, Progress};
 use crate::pane::{EnterResult, Pane};
-use crate::theme::{self, Palette, PaneColors};
+use crate::theme::{self, Palette, PaletteSource, PaneColors, THEMES, WAL_THEME};
 use crate::viewer::Viewer;
 
 const WAL_CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -53,6 +53,11 @@ enum Dialog {
     },
     Favourites {
         selected: usize,
+    },
+    Themes {
+        selected: usize,
+        original: usize,
+        scroll_to_selected: bool,
     },
     Help,
 }
@@ -116,11 +121,12 @@ struct StatusMsg {
 
 pub struct OmegaApp {
     config: Config,
-    /// Where pane settings are saved.
+    /// Where the app saves settings.
     config_path: PathBuf,
     panes: [Pane; 2],
     active: usize,
     nerd: bool,
+    active_theme: usize,
     wal_path: Option<PathBuf>,
     palette: Option<Palette>,
     wal_mtime: Option<SystemTime>,
@@ -178,8 +184,6 @@ impl OmegaApp {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(config::expand_tilde);
-        let palette = theme::load_wal(wal_path.as_deref());
-        let wal_mtime = theme::wal_mtime(wal_path.as_deref());
 
         let make_pane = |path: &str, cols| {
             Pane::new(
@@ -201,9 +205,10 @@ impl OmegaApp {
             config,
             panes,
             nerd,
+            active_theme: WAL_THEME,
             wal_path,
-            palette,
-            wal_mtime,
+            palette: None,
+            wal_mtime: None,
             last_wal_check: Instant::now(),
             colors_theme: None,
             dialog: None,
@@ -217,9 +222,22 @@ impl OmegaApp {
             config_error: None,
             close_after_op: false,
         };
-        app.apply_theme(ctx);
+        let configured_theme = THEMES
+            .iter()
+            .position(|choice| choice.name == app.config.ui_theme);
+        let theme_result = match configured_theme {
+            Some(index) => app.set_ui_theme(ctx, index),
+            None => Err(format!("Unknown ui_theme {:?}.", app.config.ui_theme)),
+        };
         if let Some(e) = font_error {
             app.set_status(e, true);
+        }
+        if let Err(e) = theme_result {
+            let _ = app.set_ui_theme(ctx, WAL_THEME);
+            app.set_status(
+                format!("{e} Check ui_theme and colors in config.toml. Using Wal."),
+                true,
+            );
         }
         if !app.nerd && app.status.is_none() {
             app.set_status("No Nerd Font found: install one or set font_path for file icons", false);
@@ -230,6 +248,21 @@ impl OmegaApp {
     // -----------------------------------------------------------------------
     // Theme
     // -----------------------------------------------------------------------
+
+    fn set_ui_theme(&mut self, ctx: &egui::Context, index: usize) -> Result<(), String> {
+        self.palette = match &THEMES[index].source {
+            PaletteSource::Wal => {
+                self.wal_mtime = theme::wal_mtime(self.wal_path.as_deref());
+                self.last_wal_check = Instant::now();
+                theme::load_wal(self.wal_path.as_deref())
+            }
+            PaletteSource::BuiltIn(palette) => Some(palette.clone()),
+            PaletteSource::Custom => Some(self.config.ui_colors.palette()?),
+        };
+        self.active_theme = index;
+        self.apply_theme(ctx);
+        Ok(())
+    }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
         let system_dark = ctx.system_theme().map(|t| t == Theme::Dark).unwrap_or(true);
@@ -248,6 +281,7 @@ impl OmegaApp {
             }
         }
         self.refresh_colors(ctx);
+        ctx.request_repaint();
     }
 
     fn refresh_colors(&mut self, ctx: &egui::Context) {
@@ -259,7 +293,7 @@ impl OmegaApp {
     /// Re-applies the theme when the wal colors change on disk or the
     /// system switches between dark and light.
     fn check_theme(&mut self, ctx: &egui::Context) {
-        if self.last_wal_check.elapsed() >= WAL_CHECK_INTERVAL {
+        if self.active_theme == WAL_THEME && self.last_wal_check.elapsed() >= WAL_CHECK_INTERVAL {
             self.last_wal_check = Instant::now();
             let m = theme::wal_mtime(self.wal_path.as_deref());
             if m != self.wal_mtime {
@@ -680,6 +714,13 @@ impl OmegaApp {
             Action::Mark => self.panes[i].toggle_mark(),
             Action::MarkAndSize => self.panes[i].mark_and_size(),
             Action::Favourites => self.dialog = Some(Dialog::Favourites { selected: 0 }),
+            Action::Themes => {
+                self.dialog = Some(Dialog::Themes {
+                    selected: self.active_theme,
+                    original: self.active_theme,
+                    scroll_to_selected: true,
+                });
+            }
             Action::Help => self.dialog = Some(Dialog::Help),
             Action::MarkAll => self.panes[i].mark_all(),
             Action::UnmarkAll => self.panes[i].unmark_all(),
@@ -1157,6 +1198,13 @@ impl OmegaApp {
                     keep = false;
                 }
             }
+            Dialog::Themes {
+                selected,
+                original,
+                scroll_to_selected,
+            } => {
+                keep = self.theme_dialog(ctx, modal, selected, *original, scroll_to_selected);
+            }
             Dialog::Help => {
                 let close_key = ctx.input_mut(|i| {
                     take_key(i, Modifiers::NONE, Key::F1) | take_key(i, Modifiers::NONE, Key::Enter)
@@ -1191,7 +1239,7 @@ impl OmegaApp {
                         ui.label(
                             RichText::new(
                                 "Start folders, focused pane, columns, sort, hidden files, \
-                                 favourites, fonts, editor and trash behaviour live here.",
+                                 favourites, themes, fonts, editor and trash behaviour live here.",
                             )
                             .weak(),
                         );
@@ -1210,6 +1258,101 @@ impl OmegaApp {
         if keep && self.dialog.is_none() {
             self.dialog = Some(dialog);
         }
+    }
+
+    fn theme_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        modal: egui::Modal,
+        selected: &mut usize,
+        original: usize,
+        scroll_to_selected: &mut bool,
+    ) -> bool {
+        let previous = *selected;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if modifiers.any() {
+                    return true;
+                }
+                *selected = match key {
+                    Key::ArrowUp => selected.saturating_sub(1),
+                    Key::ArrowDown => (*selected + 1).min(THEMES.len() - 1),
+                    _ => return true,
+                };
+                false
+            });
+        });
+        let preview = if *selected == self.active_theme {
+            Ok(())
+        } else {
+            self.set_ui_theme(ctx, *selected)
+        };
+        let scroll = std::mem::take(scroll_to_selected) || *selected != previous;
+
+        let mut clicked = None;
+        let mut apply = false;
+        let mut cancel = false;
+        let max_height = (ctx.content_rect().height() - 155.0).clamp(72.0, 320.0);
+        let modal = modal.backdrop_color(Color32::from_black_alpha(30));
+        let response = modal.show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("UI theme");
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    for (i, theme) in THEMES.iter().enumerate() {
+                        let row = ui.add(
+                            egui::Button::selectable(*selected == i, theme.label)
+                                .min_size(vec2(ui.available_width(), 0.0)),
+                        );
+                        if *selected == i && scroll {
+                            row.scroll_to_me(None);
+                        }
+                        if row.clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+            if let Err(e) = &preview {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+                ui.label("Set color0 through color15 in config.toml and restart OmegaCommander.");
+            }
+            ui.horizontal(|ui| {
+                apply = ui
+                    .add_enabled(preview.is_ok(), egui::Button::new("Apply (Enter)"))
+                    .clicked();
+                cancel = ui.button("Cancel (Esc)").clicked();
+            });
+        });
+        let enter = ctx.input_mut(|i| take_key(i, Modifiers::NONE, Key::Enter));
+        if cancel || response.should_close() {
+            if self.active_theme != original {
+                let _ = self.set_ui_theme(ctx, original);
+            }
+            return false;
+        }
+        if (apply || enter) && preview.is_ok() {
+            let name = THEMES[*selected].name;
+            if self.config.ui_theme != name {
+                self.config.ui_theme = name.to_string();
+                self.save_config();
+            }
+            return false;
+        }
+        if let Some(i) = clicked {
+            *selected = i;
+            ctx.request_repaint();
+        }
+        true
     }
 
     fn op_window(&mut self, ctx: &egui::Context) {
@@ -1565,6 +1708,7 @@ enum Action {
     Find,
     Delete,
     DeletePermanent,
+    Themes,
     Quit,
 }
 
@@ -1724,6 +1868,10 @@ const HELP_KEYS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Ctrl+F1, Ctrl+H", "Show or hide hidden files in both panes (shown faded)"),
             ("Ctrl+F3 / F4 / F5 / F6", "Sort by type / extension / time / size"),
+            (
+                "Ctrl+F10",
+                "Preview UI themes with Up / Down, Enter to save, Esc to cancel",
+            ),
             ("Click a column header", "Sort by it; click again to reverse"),
             ("Right-click a header", "Show or hide the Size, Modified and Type columns"),
             ("Ctrl+R", "Reload the pane"),
@@ -1807,6 +1955,7 @@ fn fkey_binding(mods: Modifiers, n: usize) -> Option<(&'static str, Action)> {
         (3, 4) => ("By ext", Action::Sort(SortMode::Extension)),
         (3, 5) => ("By time", Action::Sort(SortMode::Modified)),
         (3, 6) => ("By size", Action::Sort(SortMode::Size)),
+        (3, 10) => ("Themes", Action::Themes),
         _ => return None,
     };
     Some(binding)
@@ -1936,6 +2085,7 @@ mod tests {
         let linux_ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
         let mac_cmd = Modifiers { mac_cmd: true, command: true, ..Default::default() };
         assert_eq!(label(linux_ctrl, 3), Some("By type"));
+        assert_eq!(label(linux_ctrl, 10), Some("Themes"));
         assert_eq!(label(mac_cmd, 6), Some("By size"));
         assert_eq!(label(Modifiers::NONE, 2), Some("Favourites"));
     }
@@ -2101,6 +2251,70 @@ mod tests {
         h.press(Key::F1);
         h.press(Key::Escape);
         assert!(h.app.dialog.is_none());
+    }
+
+    #[test]
+    fn ui_theme_selector_previews_cancels_and_saves() {
+        let mut h = Harness::new();
+        let original = h.ctx.global_style().visuals.panel_fill;
+        let dracula = Color32::from_rgb(0x28, 0x2a, 0x36);
+        let cursor = h.cursor_name();
+        h.press_mod(Key::F10, Modifiers::CTRL);
+        h.press(Key::ArrowDown);
+        assert_eq!(h.ctx.global_style().visuals.panel_fill, dracula);
+        assert_eq!(h.cursor_name(), cursor);
+        assert!(!h.app.config_path.exists());
+
+        for _ in 0..5 {
+            h.press(Key::ArrowDown);
+        }
+        assert_eq!(h.ctx.theme(), Theme::Light);
+        h.press(Key::Escape);
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.ctx.global_style().visuals.panel_fill, original);
+        assert!(!h.app.config_path.exists());
+
+        h.press_mod(Key::F10, Modifiers::CTRL);
+        h.press(Key::ArrowDown);
+        h.press(Key::Enter);
+        assert!(h.app.dialog.is_none());
+        assert_eq!(
+            Config::load_from(&h.app.config_path).unwrap().ui_theme,
+            "dracula"
+        );
+        assert_eq!(h.ctx.global_style().visuals.panel_fill, dracula);
+
+        // A new wal palette must not replace the saved preset, but should be
+        // picked up when Wal is highlighted again.
+        fs::write(h.app.wal_path.as_ref().unwrap(), "#123456\n".repeat(16)).unwrap();
+        h.app.last_wal_check = Instant::now() - WAL_CHECK_INTERVAL;
+        h.frame(vec![]);
+        assert_eq!(h.ctx.global_style().visuals.panel_fill, dracula);
+        h.press_mod(Key::F10, Modifiers::CTRL);
+        h.press(Key::ArrowUp);
+        assert_eq!(
+            h.ctx.global_style().visuals.panel_fill,
+            Color32::from_rgb(0x12, 0x34, 0x56)
+        );
+    }
+
+    #[test]
+    fn ui_theme_selector_requires_custom_colors() {
+        let mut h = Harness::new();
+        h.press_mod(Key::F10, Modifiers::CTRL);
+        for _ in 1..THEMES.len() - 1 {
+            h.press(Key::ArrowDown);
+        }
+        let preview = h.ctx.global_style().visuals.panel_fill;
+        h.press(Key::ArrowDown);
+        h.press(Key::Enter);
+        let Some(Dialog::Themes { selected, .. }) = h.app.dialog else {
+            panic!("Custom without colors should keep the selector open");
+        };
+        assert_eq!(selected, THEMES.len() - 1);
+        assert_eq!(THEMES[selected].name, "custom");
+        assert_eq!(h.ctx.global_style().visuals.panel_fill, preview);
+        assert!(!h.app.config_path.exists());
     }
 
     #[test]
