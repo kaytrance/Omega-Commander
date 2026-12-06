@@ -146,10 +146,9 @@ package is published, install it with `paru -S omegacommander` or clone
 `https://aur.archlinux.org/omegacommander.git` and run `makepkg -si` in the
 clone with `base-devel` installed.
 
-For the first submission, add the project's `LICENSE` file, set the matching
-SPDX identifier in the `PKGBUILD`, and push the `v0.1.0` tag to GitHub. From
-`packaging/aur`, run the following with `pacman-contrib` installed for
-`updpkgsums`.
+For each new release, set `pkgver` and reset `pkgrel` to `1` in the `PKGBUILD`,
+then push the matching `v<version>` tag to GitHub. From `packaging/aur`, run
+the following with `pacman-contrib` installed for `updpkgsums`.
 
 ```sh
 updpkgsums
@@ -165,5 +164,6 @@ then create a separate checkout for the AUR package.
 git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/omegacommander.git
 ```
 
-Copy `PKGBUILD`, `.SRCINFO`, and `omegacommander.desktop` into that checkout.
-Commit them with the license for the packaging files, then run `git push -u origin master`.
+Copy `PKGBUILD`, `.SRCINFO`, and `omegacommander.desktop` from `packaging/aur`
+and `LICENSE` from the project root into that checkout. Commit those files,
+then run `git push -u origin master`.

@@ -4,8 +4,7 @@ pkgrel=1
 pkgdesc='Dual-pane desktop file manager'
 arch=('x86_64')
 url='https://github.com/kaytrance/Omega-Commander'
-# Set this to the SPDX identifier for the upstream LICENSE before submission.
-license=()
+license=('MIT')
 depends=(
     'glibc'
     'libgcc'
