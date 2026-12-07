@@ -1828,7 +1828,7 @@ impl OmegaApp {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let t = format!("OmegaCommander - {}", self.panes[self.active].path.display());
+        let t = format!("OmegaCommander - {}", config::tilde_path(&self.panes[self.active].path));
         if t != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(t.clone()));
             self.title = t;

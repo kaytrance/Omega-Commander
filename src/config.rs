@@ -216,6 +216,20 @@ pub fn expand_tilde(s: &str) -> PathBuf {
     expand_tilde_with(s, dirs::home_dir())
 }
 
+/// `p` for display, with the home folder written as `~`: `~`, `~/dev`.
+/// The inverse of [`expand_tilde`]. Other paths are shown as they are.
+pub fn tilde_path(p: &Path) -> String {
+    tilde_path_with(p, dirs::home_dir().as_deref())
+}
+
+fn tilde_path_with(p: &Path, home: Option<&Path>) -> String {
+    match home.filter(|h| h.parent().is_some()).and_then(|h| p.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => p.display().to_string(),
+    }
+}
+
 fn expand_tilde_with(s: &str, home: Option<PathBuf>) -> PathBuf {
     let Some(home) = home else {
         return PathBuf::from(s);
@@ -255,7 +269,23 @@ fn resolve_start_path_with(s: &str, home: Option<PathBuf>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use tempfile::tempdir;
+
+    #[test]
+    fn home_is_shown_as_tilde() {
+        let home = Path::new("/home/me");
+        let show = |p: &str| tilde_path_with(Path::new(p), Some(home));
+        assert_eq!(show("/home/me"), "~");
+        assert_eq!(show("/home/me/dev/x"), format!("~{0}dev{0}x", std::path::MAIN_SEPARATOR));
+        assert_eq!(show("/home/meow"), "/home/meow");
+        assert_eq!(show("/etc"), "/etc");
+        // A root home (some containers) is not abbreviated.
+        assert_eq!(tilde_path_with(Path::new("/etc"), Some(Path::new("/"))), "/etc");
+        assert_eq!(tilde_path_with(home, None), "/home/me");
+        // Round trip through expand_tilde.
+        assert_eq!(expand_tilde_with(&show("/home/me/a"), Some(home.to_path_buf())), Path::new("/home/me/a"));
+    }
 
     #[test]
     fn defaults() {

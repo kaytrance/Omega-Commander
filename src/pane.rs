@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 
 use crate::archive;
-use crate::config::{Columns, expand_tilde};
+use crate::config::{Columns, expand_tilde, tilde_path};
 use crate::entries::{self, Entry, SortMode};
 use crate::icons;
 use crate::theme::PaneColors;
@@ -874,7 +874,7 @@ impl Pane {
         };
         ui.painter().rect_filled(rect, 2.0, fill);
         let font = TextStyle::Body.resolve(ui.style());
-        let text = self.path.display().to_string();
+        let text = tilde_path(&self.path);
         let galley = elided(ui, &text, font, fg, rect.width() - 12.0);
         ui.painter().galley(
             pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0),
@@ -884,7 +884,7 @@ impl Pane {
         let resp = resp.on_hover_text("Click to type a path");
         if resp.clicked() {
             out.clicked = true;
-            self.path_edit = Some(self.path.display().to_string());
+            self.path_edit = Some(tilde_path(&self.path));
             self.path_edit_focus = true;
         }
     }
