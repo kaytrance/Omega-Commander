@@ -1,18 +1,25 @@
 [package]
 name = "omegacommander"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
 [dependencies]
+bzip2 = "0.6"
 dirs = "7.0.0"
 eframe = "0.38"
+egui_extras = { version = "0.38", default-features = false, features = ["image"] }
+flate2 = "1"
 globset = "0.4.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tar = "0.4"
 toml = "1.2.3"
 trash = "5.4.0"
+unarc-rs = { version = "0.8", default-features = false }
 walkdir = "2.5.1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

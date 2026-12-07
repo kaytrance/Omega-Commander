@@ -13,6 +13,7 @@ use eframe::egui::{
     vec2,
 };
 
+use crate::archive;
 use crate::config::{Columns, expand_tilde};
 use crate::entries::{self, Entry, SortMode};
 use crate::icons;
@@ -38,6 +39,18 @@ struct PollResult {
     mtime: Option<SystemTime>,
     /// Present only when the mtime changed.
     listing: Option<std::io::Result<Vec<Entry>>>,
+}
+
+/// An archive whose index is being read on a worker thread.
+struct PendingArchive {
+    file: PathBuf,
+    inner: String,
+    select: Option<String>,
+    /// The directory shown when the read started, for the back history.
+    from: PathBuf,
+    /// Set when the read was started by [`Pane::navigate`].
+    record_history: bool,
+    rx: Receiver<Result<archive::Index, String>>,
 }
 
 /// What a frame of [`Pane::show`] asks the app to do.
@@ -98,6 +111,9 @@ pub struct Pane {
     size_rx: Receiver<(PathBuf, u64)>,
     /// Stops the size workers of the directory we left.
     size_cancel: Arc<AtomicBool>,
+    /// Index of the archive the pane is inside; `path` then points into it.
+    archive: Option<Arc<archive::Index>>,
+    archive_pending: Option<PendingArchive>,
 }
 
 impl Pane {
@@ -136,6 +152,8 @@ impl Pane {
             size_tx,
             size_rx,
             size_cancel: Arc::new(AtomicBool::new(false)),
+            archive: None,
+            archive_pending: None,
         };
         if pane.load(&path, None).is_err() {
             // Fall back to the nearest readable ancestor, then home.
@@ -154,14 +172,115 @@ impl Pane {
     }
 
     /// Lists `dir` and makes it current. On error the old listing stays and
-    /// `error` is set.
+    /// `error` is set. A path into an archive whose index is not read yet
+    /// returns Ok at once and changes the listing when the index arrives
+    /// (see [`Pane::poll_archive`]).
     fn load(&mut self, dir: &Path, select: Option<&str>) -> Result<(), String> {
+        if !dir.is_dir()
+            && let Some((file, inner)) = archive::split(dir)
+        {
+            return self.load_archive(file, inner, select);
+        }
+        self.archive_pending = None;
         let listing = entries::list_dir(dir, self.show_hidden).map(|mut list| {
             entries::sort_entries(&mut list, self.sort, self.sort_desc);
             list
         });
         let mtime = dir_mtime(dir);
-        self.apply_listing(dir, select, listing, mtime)
+        let loaded = self.apply_listing(dir, select, listing, mtime);
+        if loaded.is_ok() {
+            self.archive = None;
+        }
+        loaded
+    }
+
+    /// Shows folder `inner` of archive `file`, from the kept index when the
+    /// file did not change, else after reading the index in the background.
+    fn load_archive(&mut self, file: PathBuf, inner: String, select: Option<&str>) -> Result<(), String> {
+        if let Some(index) = self.archive.clone().filter(|i| i.archive == file && i.is_current()) {
+            self.archive_pending = None;
+            return self.show_archive_dir(index, &inner, select);
+        }
+        let (tx, rx) = mpsc::channel();
+        let f = file.clone();
+        std::thread::Builder::new()
+            .name("omc-archive".into())
+            .spawn(move || {
+                let _ = tx.send(archive::Index::read(&f));
+            })
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        self.archive_pending = Some(PendingArchive {
+            file,
+            inner,
+            select: select.map(str::to_string),
+            from: self.path.clone(),
+            record_history: false,
+            rx,
+        });
+        self.error = None;
+        Ok(())
+    }
+
+    fn show_archive_dir(
+        &mut self,
+        index: Arc<archive::Index>,
+        inner: &str,
+        select: Option<&str>,
+    ) -> Result<(), String> {
+        let dir = archive::virtual_path(&index.archive, inner);
+        let listing = index
+            .list(inner, self.show_hidden)
+            .map(|mut list| {
+                entries::sort_entries(&mut list, self.sort, self.sort_desc);
+                list
+            })
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such folder in the archive"));
+        let shown = self.apply_listing(&dir, select, listing, None);
+        if shown.is_ok() {
+            self.archive = Some(index);
+        }
+        shown
+    }
+
+    /// Picks up an archive index read in the background. Returns whether a
+    /// read is still running.
+    pub fn poll_archive(&mut self) -> bool {
+        let Some(p) = &self.archive_pending else { return false };
+        let result = match p.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => Err("archive reader stopped".to_string()),
+        };
+        let p = self.archive_pending.take().expect("pending archive");
+        match result {
+            Ok(index) => {
+                let old = self.path.clone();
+                let shown = self.show_archive_dir(Arc::new(index), &p.inner, p.select.as_deref());
+                if shown.is_ok() && p.record_history && old != self.path {
+                    self.push_history(p.from);
+                }
+            }
+            Err(e) => self.error = Some(format!("{}: {e}", p.file.display())),
+        }
+        false
+    }
+
+    /// Whether an archive index is being read.
+    #[cfg(test)]
+    pub fn archive_busy(&self) -> bool {
+        self.archive_pending.is_some()
+    }
+
+    /// The index of the archive the pane is inside, if any.
+    pub fn archive_index(&self) -> Option<Arc<archive::Index>> {
+        self.archive.clone()
+    }
+
+    fn push_history(&mut self, dir: PathBuf) {
+        self.history.push(dir);
+        if self.history.len() > HISTORY_LIMIT {
+            self.history.remove(0);
+        }
     }
 
     /// Makes an already read (and sorted) listing of `dir` current.
@@ -208,11 +327,11 @@ impl Pane {
     pub fn navigate(&mut self, dir: &Path, select: Option<&str>) -> Result<(), String> {
         let old = self.path.clone();
         self.load(dir, select)?;
-        if old != self.path {
-            self.history.push(old);
-            if self.history.len() > HISTORY_LIMIT {
-                self.history.remove(0);
-            }
+        if let Some(p) = &mut self.archive_pending {
+            // The history entry is added once the archive opens.
+            p.record_history = true;
+        } else if old != self.path {
+            self.push_history(old);
         }
         Ok(())
     }
@@ -294,7 +413,8 @@ impl Pane {
             }
             return false;
         }
-        if self.last_poll.elapsed() < POLL_INTERVAL {
+        // Archives are read once; Ctrl+R re-reads one that changed.
+        if self.last_poll.elapsed() < POLL_INTERVAL || self.archive.is_some() || self.archive_pending.is_some() {
             return false;
         }
         self.last_poll = Instant::now();
@@ -400,7 +520,8 @@ impl Pane {
         if e.is_parent {
             return if self.go_up() { EnterResult::Navigated } else { EnterResult::Nothing };
         }
-        if e.is_dir {
+        let is_archive = self.archive.is_none() && archive::format_of(&e.path).is_some() && e.path.is_file();
+        if e.is_dir || is_archive {
             return match self.navigate(&e.path, None) {
                 Ok(()) => EnterResult::Navigated,
                 Err(_) => EnterResult::Nothing,
@@ -440,7 +561,14 @@ impl Pane {
             && !e.is_symlink
         {
             let path = e.path.clone();
-            self.start_dir_size(path);
+            match &self.archive {
+                Some(index) => {
+                    let inner = archive::member_of(&index.archive, &path).unwrap_or_default();
+                    let size = index.size_under(&inner);
+                    self.dir_sizes.insert(path, size);
+                }
+                None => self.start_dir_size(path),
+            }
         }
         self.toggle_mark();
     }
@@ -492,6 +620,28 @@ impl Pane {
             .filter(|e| !e.is_parent)
             .map(|e| e.path.clone())
             .collect();
+    }
+
+    /// Marks (or with `mark` false, unmarks) the visible entries matching
+    /// any of the `;`-separated masks, such as `*.jpg;*.png`. With
+    /// `files_only`, folders are left alone. Returns how many matched.
+    pub fn mark_matching(&mut self, masks: &str, files_only: bool, mark: bool) -> usize {
+        let masks: Vec<&str> = masks.split(';').map(str::trim).filter(|m| !m.is_empty()).collect();
+        let mut n = 0;
+        for e in &self.entries {
+            if e.is_parent || files_only && e.is_dir {
+                continue;
+            }
+            if masks.iter().any(|m| entries::mask_matches(m, &e.name)) {
+                n += 1;
+                if mark {
+                    self.marked.insert(e.path.clone());
+                } else {
+                    self.marked.remove(&e.path);
+                }
+            }
+        }
+        n
     }
 
     pub fn unmark_all(&mut self) {
@@ -629,6 +779,11 @@ impl Pane {
         );
         if n > 0 {
             s.push_str(&format!(", {n} selected ({})", entries::format_size(mbytes)));
+        }
+        if self.archive_pending.is_some() {
+            s = format!("Reading archive… | {s}");
+        } else if self.archive.is_some() {
+            s = format!("Archive, read-only (F5 extracts) | {s}");
         }
         match self.filter.as_deref() {
             Some("") => format!("Filter: (type a name or pattern, Esc closes) | {s}"),
@@ -1360,5 +1515,85 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(p.path, sub);
+    }
+
+    fn wait_archive(p: &mut Pane) {
+        for _ in 0..500 {
+            if !p.poll_archive() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("archive did not open");
+    }
+
+    #[test]
+    fn enter_archive_browse_and_leave() {
+        let t = setup();
+        let z = t.path().join("pack.zip");
+        crate::archive::tests::make_zip(&z, &[("inner/x.txt", b"x"), ("top.txt", b"12")]);
+        let mut p = pane(t.path());
+        assert!(p.select_name("pack.zip"));
+        assert_eq!(p.enter(), EnterResult::Navigated);
+        assert!(p.archive_busy());
+        wait_archive(&mut p);
+        assert_eq!(p.path, z);
+        assert!(p.archive_index().is_some());
+        assert_eq!(names(&p), ["..", "inner", "top.txt"]);
+        assert!(p.status_text().contains("read-only"));
+        // Folders inside open from the kept index, without a background read.
+        p.select_name("inner");
+        assert_eq!(p.enter(), EnterResult::Navigated);
+        assert!(!p.archive_busy());
+        assert_eq!(p.path, z.join("inner"));
+        // Files inside are reported for the app to open.
+        p.select_name("x.txt");
+        assert_eq!(p.enter(), EnterResult::OpenFile(z.join("inner").join("x.txt")));
+        // Space on a folder sizes it from the index.
+        assert!(p.go_up());
+        assert_eq!(p.cursor_entry().unwrap().name, "inner");
+        p.mark_and_size();
+        assert_eq!(p.marked_stats(), (1, 1));
+        // Refresh stays inside the archive.
+        p.refresh();
+        assert_eq!(p.path, z);
+        // Up from the root leaves the archive with the cursor on it.
+        assert!(p.go_up());
+        assert_eq!(p.path, t.path());
+        assert!(p.archive_index().is_none());
+        assert_eq!(p.cursor_entry().unwrap().name, "pack.zip");
+        // Back returns into the archive, reading it again.
+        p.back().unwrap();
+        wait_archive(&mut p);
+        assert_eq!(p.path, z);
+    }
+
+    #[test]
+    fn broken_archive_reports_error_and_stays() {
+        let t = setup();
+        fs::write(t.path().join("bad.zip"), b"not a zip").unwrap();
+        let mut p = pane(t.path());
+        p.select_name("bad.zip");
+        p.enter();
+        wait_archive(&mut p);
+        assert_eq!(p.path, t.path());
+        assert!(p.error.as_deref().unwrap_or_default().contains("bad.zip"));
+    }
+
+    #[test]
+    fn mark_by_mask() {
+        let t = setup();
+        let mut p = pane(t.path());
+        assert_eq!(p.mark_matching("*.txt", true, true), 2);
+        assert_eq!(
+            p.selection(),
+            vec![t.path().join("file1.txt"), t.path().join("file10.txt")]
+        );
+        assert_eq!(p.mark_matching("*.rs; dir_*", true, true), 1);
+        assert_eq!(p.marked.len(), 3);
+        assert_eq!(p.mark_matching("dir_*", false, true), 2);
+        assert_eq!(p.marked.len(), 5);
+        assert_eq!(p.mark_matching("*.*", true, false), 3);
+        assert_eq!(p.marked.len(), 2);
     }
 }

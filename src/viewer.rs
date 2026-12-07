@@ -172,7 +172,7 @@ fn row_end(text: &str, starts: &[usize], i: usize) -> usize {
 }
 
 /// Text of row `i` (without the newline).
-fn row_text<'a>(text: &'a str, starts: &[usize], i: usize) -> &'a str {
+pub(crate) fn row_text<'a>(text: &'a str, starts: &[usize], i: usize) -> &'a str {
     &text[starts[i]..row_end(text, starts, i)]
 }
 
@@ -266,7 +266,7 @@ fn human_size(bytes: u64) -> String {
 
 /// Reads and prepares a file for display. Blocking; the viewer calls it on a worker thread.
 pub fn load(path: &Path, limit: usize) -> Result<Loaded, String> {
-    let (data, file_size) = read_head(path, limit).map_err(|e| e.to_string())?;
+    let (data, file_size) = crate::archive::read_head(path, limit).map_err(|e| e.to_string())?;
     let truncated = (data.len() as u64) < file_size;
     let binary = is_binary(&data);
     // Binary files go straight to hex; skip building a text view nobody asked for

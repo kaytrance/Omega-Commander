@@ -24,6 +24,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::archive;
+
 /// Size of one read/write chunk for file copies.
 const CHUNK: usize = 1 << 20;
 /// Minimum interval between two progress messages.
@@ -38,6 +40,8 @@ pub enum OpKind {
     Move,
     Delete { to_trash: bool },
     MkDir,
+    Extract,
+    Pack,
 }
 
 /// What to do when a destination file already exists.
@@ -737,6 +741,19 @@ fn copy_file_item(ctx: &mut Ctx, src: &Path, smeta: &Metadata, dst: &Path) -> bo
 /// is removed on cancel and on error, and `dst` is untouched in both cases.
 fn copy_file_data(ctx: &mut Ctx, src: &Path, smeta: &Metadata, dst: &Path) -> io::Result<bool> {
     let mut input = File::open(src)?;
+    write_atomically(ctx, &mut input, dst, smeta.modified().ok(), Some(smeta.permissions()))
+}
+
+/// Writes `input` to a temp file next to `dst` and renames it into place,
+/// counting the bytes in the progress. Returns Ok(false) if cancelled. On
+/// cancel or error the temp file is removed and `dst` is untouched.
+fn write_atomically(
+    ctx: &mut Ctx,
+    input: &mut dyn Read,
+    dst: &Path,
+    mtime: Option<std::time::SystemTime>,
+    perms: Option<fs::Permissions>,
+) -> io::Result<bool> {
     let tmp = temp_path_for(dst);
     let mut out = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let result = (|| -> io::Result<bool> {
@@ -756,7 +773,7 @@ fn copy_file_data(ctx: &mut Ctx, src: &Path, smeta: &Metadata, dst: &Path) -> io
             ctx.report(false);
         }
         out.flush()?;
-        if let Ok(mtime) = smeta.modified() {
+        if let Some(mtime) = mtime {
             let _ = out.set_modified(mtime);
         }
         if ctx.sync_files {
@@ -767,7 +784,9 @@ fn copy_file_data(ctx: &mut Ctx, src: &Path, smeta: &Metadata, dst: &Path) -> io
     drop(out);
     match result {
         Ok(true) => {
-            let _ = fs::set_permissions(&tmp, smeta.permissions());
+            if let Some(perms) = perms {
+                let _ = fs::set_permissions(&tmp, perms);
+            }
             if let Err(e) = fs::rename(&tmp, dst) {
                 let _ = fs::remove_file(&tmp);
                 return Err(e);
@@ -1311,6 +1330,544 @@ pub fn make_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     }
     fs::create_dir_all(&full).map_err(|e| format!("cannot create {}: {e}", full.display()))?;
     Ok(full)
+}
+
+// ---------------------------------------------------------------------------
+// Archives: extract and pack
+// ---------------------------------------------------------------------------
+
+/// Extracts `members` (member paths, see `archive`) of the archive behind
+/// `index`. See [`run_extract`].
+pub fn spawn_extract(
+    index: Arc<archive::Index>,
+    members: Vec<String>,
+    target: PathBuf,
+    policy: ConflictPolicy,
+) -> OpHandle {
+    spawn_op(OpKind::Extract, move |cancel, emit| {
+        run_extract(&index, &members, &target, policy, cancel, emit);
+    })
+}
+
+/// Packs `sources` into a new archive `dest`. See [`run_pack`].
+pub fn spawn_pack(sources: Vec<PathBuf>, dest: PathBuf, policy: ConflictPolicy) -> OpHandle {
+    spawn_op(OpKind::Pack, move |cancel, emit| {
+        run_pack(&sources, &dest, policy, cancel, emit);
+    })
+}
+
+/// Pairs every member with its destination, by the rules of
+/// [`plan_targets`]. A relative target is resolved against the folder that
+/// holds the archive.
+fn plan_extract(archive: &Path, members: &[String], target: &Path) -> Vec<(String, PathBuf)> {
+    let target = match archive.parent() {
+        Some(dir) if target.is_relative() => dir.join(target),
+        _ => target.to_path_buf(),
+    };
+    let into_dir = members.len() != 1 || target.is_dir() || ends_with_separator(&target);
+    members
+        .iter()
+        .map(|m| {
+            let name = m.rsplit('/').next().unwrap_or(m);
+            let dst = if into_dir { target.join(name) } else { target.clone() };
+            (m.clone(), dst)
+        })
+        .collect()
+}
+
+/// Extracts `members` of the archive into `target`. A folder member brings
+/// everything under it. Files go through a temp file like copies do, and
+/// existing files follow `policy`. Symlinks are created after everything
+/// else, so no file is ever written through a link from the archive, and
+/// nothing is written through any other symlink below the target either.
+/// Names that would climb out of the target never get here: the archive
+/// module drops them.
+pub fn run_extract(
+    index: &archive::Index,
+    members: &[String],
+    target: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    emit: &dyn Fn(OpMessage),
+) -> OpSummary {
+    let mut ctx = Ctx::new(emit, cancel, policy);
+    let plan = plan_extract(&index.archive, members, target);
+    for (m, _) in &plan {
+        for x in index.members_under(m) {
+            if x.kind == archive::MemberKind::File {
+                ctx.progress.total_bytes += x.size;
+            }
+            ctx.progress.total_items += 1;
+        }
+    }
+    ctx.report(true);
+    // (destination, the plan's destination it lies under)
+    let dest_for = |path: &str| -> Option<(PathBuf, PathBuf)> {
+        let (m, dst) = plan.iter().find(|(m, _)| archive::is_under(path, m))?;
+        let rest = path[m.len()..].trim_start_matches('/');
+        let full = if rest.is_empty() { dst.clone() } else { dst.join(rest) };
+        Some((full, dst.clone()))
+    };
+    let mut links = Vec::new();
+    let result = archive::for_each_member(
+        &index.archive,
+        &|p| dest_for(p).is_some(),
+        &mut |m, data| {
+            if ctx.cancelled() {
+                return Ok(false);
+            }
+            let Some((dst, root)) = dest_for(&m.path) else { return Ok(true) };
+            let src = archive::virtual_path(&index.archive, &m.path);
+            ctx.set_current(&src);
+            if let Err(msg) = no_symlink_between(&root, &dst) {
+                ctx.item_failed(&src, msg);
+                ctx.progress.done_bytes += m.size;
+                return Ok(true);
+            }
+            match m.kind {
+                archive::MemberKind::File => extract_file(&mut ctx, &src, m, data, &dst),
+                archive::MemberKind::Dir => extract_dir(&mut ctx, &src, &dst),
+                archive::MemberKind::Symlink => {
+                    links.push((src, m.link.clone().unwrap_or_default(), dst, root));
+                }
+                archive::MemberKind::Other => {
+                    ctx.item_failed(&src, "hard links and special files are not extracted");
+                }
+            }
+            Ok(!ctx.cancelled())
+        },
+    );
+    if let Err(e) = result
+        && !ctx.cancelled()
+    {
+        ctx.error(&index.archive, e.to_string());
+    }
+    for (src, link, dst, root) in links {
+        if ctx.cancelled() {
+            break;
+        }
+        ctx.set_current(&src);
+        match no_symlink_between(&root, &dst) {
+            Ok(()) => extract_symlink(&mut ctx, &src, &link, &dst),
+            Err(msg) => ctx.item_failed(&src, msg),
+        }
+    }
+    ctx.finish()
+}
+
+/// Refuses a destination whose folders below `root` include a symlink, so
+/// an extraction cannot be redirected somewhere else.
+fn no_symlink_between(root: &Path, dst: &Path) -> Result<(), String> {
+    let Ok(rest) = dst.strip_prefix(root) else { return Ok(()) };
+    let mut p = root.to_path_buf();
+    let mut parts: Vec<_> = rest.components().collect();
+    parts.pop(); // dst itself may be replaced; only its folders matter
+    for c in std::iter::once(None).chain(parts.into_iter().map(Some)) {
+        if let Some(c) = c {
+            p.push(c);
+        } else if root == dst {
+            break;
+        }
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{} is a symlink; not extracting through it", p.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the destination of an extracted file or link and creates its
+/// parent folders. Ok(false) when skipped or cancelled.
+fn prepare_extract_dst(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(dst) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", dst.display())),
+        Ok(d) if d.is_dir() => {
+            return Err(format!("cannot overwrite folder {} with a file", dst.display()));
+        }
+        Ok(_) => match ctx.resolve_conflict(src, dst) {
+            Resolution::Overwrite => {}
+            Resolution::Skip => {
+                ctx.item_skipped();
+                return Ok(false);
+            }
+            Resolution::Cancel => return Ok(false),
+        },
+    }
+    ensure_parent(dst)?;
+    Ok(true)
+}
+
+fn extract_file(ctx: &mut Ctx, src: &Path, m: &archive::Member, data: &mut dyn Read, dst: &Path) {
+    let before = ctx.progress.done_bytes;
+    let finish_bytes = |ctx: &mut Ctx| ctx.progress.done_bytes = before + m.size;
+    match prepare_extract_dst(ctx, src, dst) {
+        Ok(true) => {}
+        Ok(false) => return finish_bytes(ctx),
+        Err(msg) => {
+            ctx.item_failed(src, msg);
+            return finish_bytes(ctx);
+        }
+    }
+    match write_atomically(ctx, data, dst, m.modified, member_permissions(m.mode)) {
+        Ok(true) => {
+            finish_bytes(ctx);
+            ctx.item_ok();
+        }
+        Ok(false) => {}
+        Err(e) => {
+            ctx.item_failed(src, e.to_string());
+            finish_bytes(ctx);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn member_permissions(mode: Option<u32>) -> Option<fs::Permissions> {
+    use std::os::unix::fs::PermissionsExt;
+    // No setuid/setgid/sticky bits from an archive, and the owner can
+    // always read what was extracted.
+    mode.map(|m| fs::Permissions::from_mode((m & 0o777) | 0o400))
+}
+
+#[cfg(not(unix))]
+fn member_permissions(_mode: Option<u32>) -> Option<fs::Permissions> {
+    None
+}
+
+fn extract_dir(ctx: &mut Ctx, src: &Path, dst: &Path) {
+    match fs::symlink_metadata(dst) {
+        Ok(d) if d.is_dir() => ctx.item_ok(),
+        Ok(_) => ctx.item_failed(src, format!("{} exists and is not a folder", dst.display())),
+        Err(_) => match fs::create_dir_all(dst) {
+            Ok(()) => ctx.item_ok(),
+            Err(e) => ctx.item_failed(src, format!("cannot create {}: {e}", dst.display())),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn extract_symlink(ctx: &mut Ctx, src: &Path, link: &str, dst: &Path) {
+    if link.is_empty() {
+        return ctx.item_failed(src, "symlink without a target");
+    }
+    match prepare_extract_dst(ctx, src, dst) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(msg) => return ctx.item_failed(src, msg),
+    }
+    if fs::symlink_metadata(dst).is_ok()
+        && let Err(e) = fs::remove_file(dst)
+    {
+        return ctx.item_failed(src, format!("cannot replace {}: {e}", dst.display()));
+    }
+    match std::os::unix::fs::symlink(link, dst) {
+        Ok(()) => ctx.item_ok(),
+        Err(e) => ctx.item_failed(src, e.to_string()),
+    }
+}
+
+#[cfg(not(unix))]
+fn extract_symlink(ctx: &mut Ctx, src: &Path, _link: &str, _dst: &Path) {
+    ctx.item_failed(src, "symlinks are not extracted on this system");
+}
+
+/// Packs `sources` (files and whole folders, each under its own name) into
+/// a new archive at `dest`; the extension picks zip, tar or tar.gz. The
+/// archive is written to a temp file and renamed into place at the end, so
+/// a failed or cancelled pack leaves no partial archive and an existing
+/// `dest` (replaced only after a conflict answer) survives until then.
+/// Symlinks are stored as links.
+pub fn run_pack(
+    sources: &[PathBuf],
+    dest: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    emit: &dyn Fn(OpMessage),
+) -> OpSummary {
+    let mut ctx = Ctx::new(emit, cancel, policy);
+    let (bytes, items) = scan(sources, cancel);
+    ctx.progress.total_bytes = bytes;
+    ctx.progress.total_items = items;
+    ctx.report(true);
+    let Some(format) = archive::format_of(dest).filter(|f| f.can_pack()) else {
+        ctx.error(dest, "name the archive .zip, .tar, .tar.gz or .tar.bz2");
+        return ctx.finish();
+    };
+    if sources.is_empty() {
+        return ctx.finish();
+    }
+    if sources.iter().any(|s| paths_equal(s, dest)) {
+        ctx.error(dest, "cannot pack an archive into itself");
+        return ctx.finish();
+    }
+    match fs::symlink_metadata(dest) {
+        Ok(m) if m.is_dir() => {
+            ctx.error(dest, "a folder with this name exists");
+            return ctx.finish();
+        }
+        Ok(_) => match ctx.resolve_conflict(&sources[0], dest) {
+            Resolution::Overwrite => {}
+            Resolution::Skip => {
+                ctx.item_skipped();
+                return ctx.finish();
+            }
+            Resolution::Cancel => return ctx.finish(),
+        },
+        Err(_) => {}
+    }
+    if let Err(msg) = ensure_parent(dest) {
+        ctx.error(dest, msg);
+        return ctx.finish();
+    }
+    let tmp = temp_path_for(dest);
+    let file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        Ok(f) => f,
+        Err(e) => {
+            ctx.error(dest, e.to_string());
+            return ctx.finish();
+        }
+    };
+    let skip = [tmp.clone(), dest.to_path_buf()];
+    let result = match format {
+        archive::Format::Zip => pack_zip(&mut ctx, sources, file, &skip),
+        archive::Format::Tar => {
+            let mut b = tar::Builder::new(io::BufWriter::new(file));
+            match pack_tar(&mut ctx, sources, &mut b, &skip) {
+                Ok(true) => b.into_inner().and_then(|mut w| w.flush()).map(|()| true),
+                other => other,
+            }
+        }
+        archive::Format::TarGz => {
+            let gz = flate2::write::GzEncoder::new(io::BufWriter::new(file), flate2::Compression::default());
+            let mut b = tar::Builder::new(gz);
+            match pack_tar(&mut ctx, sources, &mut b, &skip) {
+                Ok(true) => b
+                    .into_inner()
+                    .and_then(|gz| gz.finish())
+                    .and_then(|mut w| w.flush())
+                    .map(|()| true),
+                other => other,
+            }
+        }
+        archive::Format::TarBz2 => {
+            let bz = bzip2::write::BzEncoder::new(io::BufWriter::new(file), bzip2::Compression::default());
+            let mut b = tar::Builder::new(bz);
+            match pack_tar(&mut ctx, sources, &mut b, &skip) {
+                Ok(true) => b
+                    .into_inner()
+                    .and_then(|bz| bz.finish())
+                    .and_then(|mut w| w.flush())
+                    .map(|()| true),
+                other => other,
+            }
+        }
+        archive::Format::SevenZ | archive::Format::Rar | archive::Format::Arj => {
+            unreachable!("filtered by can_pack")
+        }
+    };
+    match result {
+        Ok(true) => {
+            if let Err(e) = fs::rename(&tmp, dest) {
+                let _ = fs::remove_file(&tmp);
+                ctx.error(dest, e.to_string());
+            }
+        }
+        Ok(false) => {
+            let _ = fs::remove_file(&tmp);
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            if !ctx.cancelled() {
+                ctx.error(dest, e.to_string());
+            }
+        }
+    }
+    ctx.finish()
+}
+
+type PackVisit<'v> = dyn FnMut(&mut Ctx, &Path, &str, &Metadata) -> io::Result<()> + 'v;
+
+/// Walks every source without following symlinks and calls `visit` with the
+/// path, its name inside the archive (`/`-separated, starting with the
+/// source's own name) and its metadata. An unreadable entry counts as a
+/// failed item; an error from `visit` (writing the archive) stops the walk.
+/// Returns Ok(false) when cancelled.
+fn walk_sources(
+    ctx: &mut Ctx,
+    sources: &[PathBuf],
+    skip: &[PathBuf],
+    visit: &mut PackVisit,
+) -> io::Result<bool> {
+    for src in sources {
+        let base = src.parent().unwrap_or(Path::new(""));
+        for entry in walkdir::WalkDir::new(src).follow_links(false).sort_by_file_name() {
+            if ctx.cancelled() {
+                return Ok(false);
+            }
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    let p = e.path().map(Path::to_path_buf).unwrap_or_else(|| src.clone());
+                    ctx.item_failed(&p, e.to_string());
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if skip.iter().any(|s| paths_equal(s, path)) {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(e) => {
+                    ctx.item_failed(path, e.to_string());
+                    continue;
+                }
+            };
+            let rel = path.strip_prefix(base).unwrap_or(path);
+            let name: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            ctx.set_current(path);
+            visit(ctx, path, &name.join("/"), &meta)?;
+        }
+    }
+    Ok(!ctx.cancelled())
+}
+
+/// Reads `input` into `out` in chunks, counting progress. Cancelling
+/// returns an error, which aborts the pack.
+fn copy_counted(ctx: &mut Ctx, input: &mut dyn Read, out: &mut dyn Write) -> io::Result<()> {
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        if ctx.cancelled() {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = match input.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        out.write_all(&buf[..n])?;
+        ctx.progress.done_bytes += n as u64;
+        ctx.report(false);
+    }
+}
+
+fn pack_zip(ctx: &mut Ctx, sources: &[PathBuf], file: File, skip: &[PathBuf]) -> io::Result<bool> {
+    use zip::write::SimpleFileOptions;
+    let mut zip = zip::ZipWriter::new(io::BufWriter::new(file));
+    let done = walk_sources(ctx, sources, skip, &mut |ctx, path, name, meta| {
+        let mut opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        if let Some(t) = meta.modified().ok().and_then(archive::to_zip_time) {
+            opts = opts.last_modified_time(t);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            opts = opts.unix_permissions(meta.permissions().mode() & 0o7777);
+        }
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            zip.add_directory(format!("{name}/"), opts).map_err(io::Error::other)?;
+        } else if ft.is_symlink() {
+            let target = match fs::read_link(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    ctx.item_failed(path, e.to_string());
+                    return Ok(());
+                }
+            };
+            zip.add_symlink(name, target.to_string_lossy(), opts).map_err(io::Error::other)?;
+        } else if ft.is_file() {
+            let mut input = match File::open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    ctx.item_failed(path, e.to_string());
+                    ctx.progress.done_bytes += meta.len();
+                    return Ok(());
+                }
+            };
+            let opts = opts.large_file(meta.len() >= u64::from(u32::MAX));
+            zip.start_file(name, opts).map_err(io::Error::other)?;
+            copy_counted(ctx, &mut input, &mut zip)?;
+        } else {
+            ctx.item_failed(path, "unsupported file type (device, fifo or socket)");
+            return Ok(());
+        }
+        ctx.item_ok();
+        Ok(())
+    })?;
+    if !done {
+        return Ok(false);
+    }
+    zip.finish().map_err(io::Error::other)?.flush()?;
+    Ok(true)
+}
+
+/// Counts the bytes read from a file being packed and stops on cancel.
+struct CountingReader<'c, 'a> {
+    inner: File,
+    ctx: &'c mut Ctx<'a>,
+}
+
+impl Read for CountingReader<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.ctx.cancelled() {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        self.ctx.progress.done_bytes += n as u64;
+        self.ctx.report(false);
+        Ok(n)
+    }
+}
+
+fn pack_tar<W: Write>(
+    ctx: &mut Ctx,
+    sources: &[PathBuf],
+    builder: &mut tar::Builder<W>,
+    skip: &[PathBuf],
+) -> io::Result<bool> {
+    builder.follow_symlinks(false);
+    walk_sources(ctx, sources, skip, &mut |ctx, path, name, meta| {
+        let ft = meta.file_type();
+        let mut h = tar::Header::new_gnu();
+        h.set_metadata(meta);
+        if ft.is_dir() {
+            h.set_size(0);
+            builder.append_data(&mut h, name, io::empty())?;
+        } else if ft.is_symlink() {
+            let target = match fs::read_link(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    ctx.item_failed(path, e.to_string());
+                    return Ok(());
+                }
+            };
+            h.set_size(0);
+            builder.append_link(&mut h, name, &target)?;
+        } else if ft.is_file() {
+            let inner = match File::open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    ctx.item_failed(path, e.to_string());
+                    ctx.progress.done_bytes += meta.len();
+                    return Ok(());
+                }
+            };
+            // The header has the size from the stat; a file that grew since
+            // must not write more than that, or the archive breaks.
+            let reader = CountingReader { inner, ctx: &mut *ctx };
+            builder.append_data(&mut h, name, reader.take(meta.len()))?;
+        } else {
+            ctx.item_failed(path, "unsupported file type (device, fifo or socket)");
+            return Ok(());
+        }
+        ctx.item_ok();
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2419,5 +2976,138 @@ mod tests {
         let msgs: Vec<FindMessage> = rx.iter().collect();
         assert!(msgs.contains(&FindMessage::Found(t.path().join("main.rs"))));
         assert!(matches!(msgs.last(), Some(FindMessage::Done { .. })));
+    }
+
+    // ----- archives ---------------------------------------------------------
+
+    fn extract(
+        archive_path: &Path,
+        members: &[&str],
+        target: &Path,
+        policy: ConflictPolicy,
+    ) -> (OpSummary, Vec<OpMessage>) {
+        let index = archive::Index::read(archive_path).unwrap();
+        let members: Vec<String> = members.iter().map(|m| m.to_string()).collect();
+        collect(|c, e| run_extract(&index, &members, target, policy, c, e))
+    }
+
+    #[test]
+    fn extract_file_and_folder_from_zip() {
+        let t = tempfile::tempdir().unwrap();
+        let z = t.path().join("a.zip");
+        archive::tests::make_zip(
+            &z,
+            &[("top.txt", b"top"), ("dir/one.txt", b"1"), ("dir/sub/two.txt", b"22"), ("other.txt", b"x")],
+        );
+        let out = t.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let (s, _) = extract(&z, &["top.txt", "dir"], &out, ConflictPolicy::Ask);
+        assert_eq!((s.failed, s.cancelled), (0, false));
+        assert_eq!(read(&out.join("top.txt")), "top");
+        assert_eq!(read(&out.join("dir/one.txt")), "1");
+        assert_eq!(read(&out.join("dir/sub/two.txt")), "22");
+        assert!(!out.join("other.txt").exists());
+        // One member to a new name.
+        let (s, _) = extract(&z, &["dir/sub/two.txt"], &out.join("renamed.txt"), ConflictPolicy::Ask);
+        assert_eq!(s.failed, 0);
+        assert_eq!(read(&out.join("renamed.txt")), "22");
+        // No temp files left behind.
+        let leftovers: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("omc-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn extract_follows_conflict_policy() {
+        let t = tempfile::tempdir().unwrap();
+        let tg = t.path().join("a.tar.gz");
+        archive::tests::make_tar_gz(&tg, &[("f.txt", b"new")]);
+        let out = t.path().join("out");
+        write(&out.join("f.txt"), "old");
+        let (s, _) = extract(&tg, &["f.txt"], &out, ConflictPolicy::Skip);
+        assert_eq!(s.skipped, 1);
+        assert_eq!(read(&out.join("f.txt")), "old");
+        let (s, _) = extract(&tg, &["f.txt"], &out, ConflictPolicy::Overwrite);
+        assert_eq!(s.ok, 1);
+        assert_eq!(read(&out.join("f.txt")), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_does_not_write_through_symlinks() {
+        let t = tempfile::tempdir().unwrap();
+        let z = t.path().join("a.zip");
+        archive::tests::make_zip(&z, &[("d/f.txt", b"payload")]);
+        let out = t.path().join("out");
+        let elsewhere = t.path().join("elsewhere");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, out.join("d")).unwrap();
+        let (s, _) = extract(&z, &["d"], &out, ConflictPolicy::Overwrite);
+        assert!(s.failed > 0);
+        assert!(!elsewhere.join("f.txt").exists());
+    }
+
+    #[test]
+    fn pack_and_extract_round_trip_in_every_format() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        write(&src.join("a.txt"), "alpha");
+        write(&src.join("nested/b.txt"), "beta");
+        fs::create_dir_all(src.join("empty")).unwrap();
+        write(&t.path().join("loose.txt"), "loose");
+        for name in ["out.zip", "out.tar", "out.tar.gz", "out.tar.bz2"] {
+            let dest = t.path().join(name);
+            let sources = [src.clone(), t.path().join("loose.txt")];
+            let (s, _) = collect(|c, e| run_pack(&sources, &dest, ConflictPolicy::Ask, c, e));
+            assert_eq!((s.failed, s.cancelled), (0, false), "{name}");
+            assert_eq!(s.ok, 6, "{name}"); // src, a, empty, nested, b, loose
+            let index = archive::Index::read(&dest).unwrap();
+            let mut listed: Vec<String> =
+                index.list("src", false).unwrap().iter().map(|e| e.name.clone()).collect();
+            listed.sort();
+            assert_eq!(listed, ["..", "a.txt", "empty", "nested"], "{name}");
+            let out = t.path().join(format!("x-{name}"));
+            let (s, _) = extract(&dest, &["src", "loose.txt"], &out, ConflictPolicy::Ask);
+            assert_eq!(s.failed, 0, "{name}");
+            assert_eq!(read(&out.join("src/nested/b.txt")), "beta");
+            assert_eq!(read(&out.join("loose.txt")), "loose");
+            assert!(out.join("src/empty").is_dir());
+        }
+    }
+
+    #[test]
+    fn pack_refuses_unknown_extension_and_keeps_existing_on_skip() {
+        let t = tempfile::tempdir().unwrap();
+        write(&t.path().join("a.txt"), "a");
+        let sources = [t.path().join("a.txt")];
+        for bad in ["x.rar", "x.7z", "x.txt"] {
+            let (s, _) = collect(|c, e| run_pack(&sources, &t.path().join(bad), ConflictPolicy::Ask, c, e));
+            assert_eq!(s.failed, 1, "{bad}");
+            assert!(!t.path().join(bad).exists());
+        }
+        let dest = t.path().join("x.zip");
+        write(&dest, "not really a zip");
+        let (s, _) = collect(|c, e| run_pack(&sources, &dest, ConflictPolicy::Skip, c, e));
+        assert_eq!(s.skipped, 1);
+        assert_eq!(read(&dest), "not really a zip");
+    }
+
+    #[test]
+    fn extract_from_7z_rar_and_arj() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = extract(&fixtures.join("nested.7z"), &["docs", "top.txt"], t.path(), ConflictPolicy::Ask);
+        assert_eq!((s.ok, s.failed), (3, 0));
+        assert_eq!(read(&t.path().join("docs/note.txt")), "seven zip\n");
+        let (s, _) = extract(&fixtures.join("solid.rar"), &["tiny.txt"], t.path(), ConflictPolicy::Ask);
+        assert_eq!((s.ok, s.failed), (1, 0));
+        assert_eq!(fs::metadata(t.path().join("tiny.txt")).unwrap().len(), 9);
+        let (s, _) = extract(&fixtures.join("method1.arj"), &["LICENSE"], t.path(), ConflictPolicy::Ask);
+        assert_eq!((s.ok, s.failed), (1, 0));
+        assert_eq!(fs::metadata(t.path().join("LICENSE")).unwrap().len(), 11357);
     }
 }

@@ -353,6 +353,17 @@ pub fn format_time_with_offset(t: SystemTime, offset_secs: i64) -> String {
     )
 }
 
+/// (year, month, day, hour, minute, second) of `t` in UTC.
+pub fn utc_parts(t: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400) as u32;
+    (y, m, d, rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
 /// Converts days since 1970-01-01 to a (year, month, day) proleptic Gregorian
 /// date. Howard Hinnant's `civil_from_days` algorithm.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -378,6 +389,16 @@ pub fn filter_matches(filter: &str, name: &str) -> bool {
     if !pat.iter().any(|c| matches!(c, '*' | '?')) {
         return name.starts_with(&pat);
     }
+    wildcard_match(&pat, &name)
+}
+
+/// Selection mask match (the + and - keys), case insensitive. A mask must
+/// match the whole name: `*.jpg`, `img_??.png`, or a plain name. `*.*`
+/// means everything, as in Total Commander, names without a dot included.
+pub fn mask_matches(mask: &str, name: &str) -> bool {
+    let mask = if mask == "*.*" { "*" } else { mask };
+    let pat: Vec<char> = mask.chars().flat_map(char::to_lowercase).collect();
+    let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
     wildcard_match(&pat, &name)
 }
 
@@ -656,6 +677,23 @@ mod tests {
         let w: W = toml::from_str("m = \"modified\"").unwrap();
         assert_eq!(w.m, SortMode::Modified);
         assert_eq!(SortMode::default(), SortMode::Type);
+    }
+
+    #[test]
+    fn selection_masks_match_whole_names() {
+        assert!(mask_matches("*.jpg", "A.JPG"));
+        assert!(!mask_matches("*.jpg", "a.jpg.bak"));
+        assert!(mask_matches("*.*", "Makefile"));
+        assert!(mask_matches("*", "x"));
+        assert!(mask_matches("readme.md", "README.md"));
+        assert!(!mask_matches("read", "readme.md"));
+        assert!(mask_matches("img_??.png", "img_01.png"));
+    }
+
+    #[test]
+    fn utc_parts_of_a_known_time() {
+        let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(utc_parts(t), (2023, 11, 14, 22, 13, 20));
     }
 
     #[test]

@@ -19,14 +19,46 @@ Midnight Commander. It is written in Rust with egui.
 - File type icons from a Nerd Font, with plain Unicode symbols when no Nerd
   Font is installed.
 - A built-in viewer, external editor.
-- Copy, move, delete and find run on a background thread with a progress
-  dialog and a Cancel button. The window keeps responding while they run.
+- Zip, 7z, RAR, ARJ, tar, tar.gz and tar.bz2 archives open like folders.
+  See Archives.
+- Quick view (Shift+F3): the other pane previews the file or folder under the
+  cursor. Text and binary files show as in the viewer, images are scaled to
+  fit, and folders show their file count and total size.
+- `+` and `-` mark and unmark by pattern, such as `*.jpg;*.png`. Ctrl+A and
+  Ctrl+D mark and unmark everything.
+- Copy, move, delete, find, extract and pack run on a background thread with
+  a progress dialog and a Cancel button. The window keeps responding while
+  they run.
 
 ## Keys
 
 The bar at the bottom shows F1 to F10. Holding Alt, Shift or Ctrl relabels
 the buttons with what each key does under that modifier; keys with nothing
 bound are blank. Press F1 for all commands.
+
+## Archives
+
+Enter on a `.zip`, `.7z`, `.rar`, `.arj`, `.tar`, `.tar.gz`, `.tgz`,
+`.tar.bz2` or `.tbz2` file opens it as a folder.
+Backspace at its top level leaves it. Archives are read-only:
+
+- F5 extracts the selection to the other pane, with the usual overwrite
+  prompts.
+- F3 and quick view (Shift+F3) show a file inside without extracting it.
+- Enter on a file inside extracts it to a temp folder and opens it with its
+  default application.
+- Alt+F5 packs the selection into a new archive. The name's extension picks
+  the format: `.zip` (the default), `.tar`, `.tar.gz` or `.tar.bz2`. 7z,
+  RAR and ARJ are read-only.
+
+7z, RAR and ARJ are read with the pure-Rust `unarc-rs` crate, so no
+external tools are needed. It decodes one whole file into memory at a time,
+so F3 and quick view skip files bigger than 256 MiB inside these formats.
+F5 still extracts them. Encrypted archives are not supported.
+
+Symlinks inside an archive are extracted last, and nothing is written
+through a symlink below the target folder. Entries whose names climb out of
+the archive with `..` are not listed.
 
 ## Configuration
 
