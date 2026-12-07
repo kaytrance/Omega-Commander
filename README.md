@@ -173,29 +173,9 @@ cargo test --locked
 
 ### Arch Linux
 
-The [AUR package recipe](packaging/aur/PKGBUILD) targets x86_64. Once the
-package is published, install it with `paru -S omegacommander` or clone
-`https://aur.archlinux.org/omegacommander.git` and run `makepkg -si` in the
-clone with `base-devel` installed.
-
-For each new release, set `pkgver` and reset `pkgrel` to `1` in the `PKGBUILD`,
-then push the matching `v<version>` tag to GitHub. From `packaging/aur`, run
-the following with `pacman-contrib` installed for `updpkgsums`.
+On x86_64, run `makepkg -s` in `packaging/aur` with `base-devel` installed
+to build the package. Install it with `pacman` using the resulting filename.
 
 ```sh
-updpkgsums
-makepkg --printsrcinfo > .SRCINFO
-makepkg -s
+sudo pacman -U ./omegacommander-VERSION-RELEASE-x86_64.pkg.tar.zst
 ```
-
-Register your SSH key as described in the
-[AUR submission guidelines](https://wiki.archlinux.org/title/AUR_submission_guidelines),
-then create a separate checkout for the AUR package.
-
-```sh
-git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/omegacommander.git
-```
-
-Copy `PKGBUILD`, `.SRCINFO`, and `omegacommander.desktop` from `packaging/aur`
-and `LICENSE` from the project root into that checkout. Commit those files,
-then run `git push -u origin master`.
