@@ -82,7 +82,9 @@ fn fc_match(name: &str) -> Option<PathBuf> {
     let families = lines.next().unwrap_or("");
     // "PragmataPro:style=Bold" asks for a family plus a style.
     let wanted = normalize_font_name(name.split(':').next().unwrap_or(name));
-    let matches = families.split(',').any(|f| normalize_font_name(f) == wanted);
+    let matches = families
+        .split(',')
+        .any(|f| normalize_font_name(f) == wanted);
     (matches && file.is_file()).then_some(file)
 }
 
@@ -131,7 +133,9 @@ const MAX_SEARCH_DEPTH: usize = 6;
 /// but missing, a warning goes to stderr and the system font dirs are searched.
 #[allow(dead_code)] // contract API; the app tries all candidates
 pub fn find_nerd_font(config_font_path: Option<&str>) -> Option<PathBuf> {
-    find_nerd_font_candidates(config_font_path).into_iter().next()
+    find_nerd_font_candidates(config_font_path)
+        .into_iter()
+        .next()
 }
 
 /// All Nerd Font files worth trying, best first: `font_path` from the
@@ -335,7 +339,10 @@ fn read_font(path: &Path) -> Option<Vec<u8>> {
     match std::fs::read(path) {
         Ok(bytes) if looks_like_font(&bytes) && font_is_usable(&bytes) => Some(bytes),
         Ok(bytes) if looks_like_font(&bytes) => {
-            eprintln!("omegacommander: {} is damaged or not usable, skipping it", path.display());
+            eprintln!(
+                "omegacommander: {} is damaged or not usable, skipping it",
+                path.display()
+            );
             None
         }
         Ok(_) => {
@@ -365,14 +372,18 @@ fn font_definitions(ui_font: Option<Vec<u8>>, nerd_font: Option<Vec<u8>>) -> Fon
         text.insert(0, HACK.to_owned());
     }
     if let Some(bytes) = ui_font {
-        defs.font_data
-            .insert(UI_FONT_NAME.to_owned(), Arc::new(FontData::from_owned(bytes)));
+        defs.font_data.insert(
+            UI_FONT_NAME.to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
         text.insert(0, UI_FONT_NAME.to_owned());
     }
     let mut icons = text.clone();
     if let Some(bytes) = nerd_font {
-        defs.font_data
-            .insert(NERD_FONT_NAME.to_owned(), Arc::new(FontData::from_owned(bytes)));
+        defs.font_data.insert(
+            NERD_FONT_NAME.to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
         text.push(NERD_FONT_NAME.to_owned());
         icons.insert(0, NERD_FONT_NAME.to_owned());
     }
@@ -1330,19 +1341,36 @@ mod tests {
     #[test]
     fn find_font_file_by_name_prefers_exact_then_regular() {
         let dir = tempfile::tempdir().unwrap();
-        for n in ["FooMono-Bold.ttf", "FooMono-Regular.ttf", "Bar.otf", "Baz.txt"] {
+        for n in [
+            "FooMono-Bold.ttf",
+            "FooMono-Regular.ttf",
+            "Bar.otf",
+            "Baz.txt",
+        ] {
             std::fs::write(dir.path().join(n), b"x").unwrap();
         }
         let dirs = [dir.path().to_path_buf()];
         assert_eq!(
-            find_font_file_by_name(&dirs, "Foo Mono").unwrap().file_name().unwrap(),
+            find_font_file_by_name(&dirs, "Foo Mono")
+                .unwrap()
+                .file_name()
+                .unwrap(),
             "FooMono-Regular.ttf"
         );
-        assert_eq!(find_font_file_by_name(&dirs, "bar").unwrap().file_name().unwrap(), "Bar.otf");
+        assert_eq!(
+            find_font_file_by_name(&dirs, "bar")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "Bar.otf"
+        );
         assert!(find_font_file_by_name(&dirs, "baz").is_none());
         std::fs::write(dir.path().join("FooMono.ttf"), b"x").unwrap();
         assert_eq!(
-            find_font_file_by_name(&dirs, "FooMono").unwrap().file_name().unwrap(),
+            find_font_file_by_name(&dirs, "FooMono")
+                .unwrap()
+                .file_name()
+                .unwrap(),
             "FooMono.ttf"
         );
     }
@@ -1389,13 +1417,20 @@ mod tests {
         let good = dir.path().join("GoodNerdFont-Regular.ttf");
         std::fs::write(&good, bytes).unwrap();
         let ctx = egui::Context::default();
-        assert!(install_first_usable_font(&ctx, [bad.as_path(), good.as_path()]));
+        assert!(install_first_usable_font(
+            &ctx,
+            [bad.as_path(), good.as_path()]
+        ));
     }
 
     #[test]
     fn ranked_search_lists_all_candidates_best_first() {
         let dir = tempfile::tempdir().unwrap();
-        for n in ["FooNerdFont-Bold.ttf", "FooNerdFontMono-Regular.ttf", "Other.ttf"] {
+        for n in [
+            "FooNerdFont-Bold.ttf",
+            "FooNerdFontMono-Regular.ttf",
+            "Other.ttf",
+        ] {
             std::fs::write(dir.path().join(n), b"x").unwrap();
         }
         let v = search_dirs_ranked(&[dir.path().to_path_buf()]);

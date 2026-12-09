@@ -3,6 +3,7 @@
 //! The config lives in `config_dir()/config.toml`. Every field has a default,
 //! so a partial file is valid and missing keys fall back to defaults.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +66,9 @@ pub struct Config {
     pub active_pane: PaneSide,
     /// Folders listed in the F2 favourites window.
     pub favourites: Vec<String>,
+    /// Programs that Enter uses for files, keyed by extension without the
+    /// dot. A key can list several extensions separated by commas.
+    pub open_with: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -108,6 +112,7 @@ impl Default for Config {
             confirm_overwrite: true,
             active_pane: PaneSide::Right,
             favourites: Vec::new(),
+            open_with: BTreeMap::new(),
         }
     }
 }
@@ -167,8 +172,8 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Result<Config, String> {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text =
+            fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut cfg: Config =
             toml::from_str(&text).map_err(|e| format!("invalid config {}: {e}", path.display()))?;
         cfg.normalize();
@@ -187,7 +192,8 @@ impl Config {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        let text = toml::to_string_pretty(self).map_err(|e| format!("cannot serialize config: {e}"))?;
+        let text =
+            toml::to_string_pretty(self).map_err(|e| format!("cannot serialize config: {e}"))?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
@@ -223,7 +229,10 @@ pub fn tilde_path(p: &Path) -> String {
 }
 
 fn tilde_path_with(p: &Path, home: Option<&Path>) -> String {
-    match home.filter(|h| h.parent().is_some()).and_then(|h| p.strip_prefix(h).ok()) {
+    match home
+        .filter(|h| h.parent().is_some())
+        .and_then(|h| p.strip_prefix(h).ok())
+    {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
         Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
         None => p.display().to_string(),
@@ -237,9 +246,13 @@ fn expand_tilde_with(s: &str, home: Option<PathBuf>) -> PathBuf {
     if s == "~" {
         return home;
     }
-    let rest = s
-        .strip_prefix("~/")
-        .or_else(|| if cfg!(windows) { s.strip_prefix("~\\") } else { None });
+    let rest = s.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            s.strip_prefix("~\\")
+        } else {
+            None
+        }
+    });
     match rest {
         Some(rest) => home.join(rest),
         None => PathBuf::from(s),
@@ -277,14 +290,23 @@ mod tests {
         let home = Path::new("/home/me");
         let show = |p: &str| tilde_path_with(Path::new(p), Some(home));
         assert_eq!(show("/home/me"), "~");
-        assert_eq!(show("/home/me/dev/x"), format!("~{0}dev{0}x", std::path::MAIN_SEPARATOR));
+        assert_eq!(
+            show("/home/me/dev/x"),
+            format!("~{0}dev{0}x", std::path::MAIN_SEPARATOR)
+        );
         assert_eq!(show("/home/meow"), "/home/meow");
         assert_eq!(show("/etc"), "/etc");
         // A root home (some containers) is not abbreviated.
-        assert_eq!(tilde_path_with(Path::new("/etc"), Some(Path::new("/"))), "/etc");
+        assert_eq!(
+            tilde_path_with(Path::new("/etc"), Some(Path::new("/"))),
+            "/etc"
+        );
         assert_eq!(tilde_path_with(home, None), "/home/me");
         // Round trip through expand_tilde.
-        assert_eq!(expand_tilde_with(&show("/home/me/a"), Some(home.to_path_buf())), Path::new("/home/me/a"));
+        assert_eq!(
+            expand_tilde_with(&show("/home/me/a"), Some(home.to_path_buf())),
+            Path::new("/home/me/a")
+        );
     }
 
     #[test]
@@ -292,7 +314,15 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.left_path, "~");
         assert_eq!(c.right_path, "~");
-        assert_eq!(c.left_columns, Columns { name: true, size: true, modified: true, file_type: false });
+        assert_eq!(
+            c.left_columns,
+            Columns {
+                name: true,
+                size: true,
+                modified: true,
+                file_type: false
+            }
+        );
         assert_eq!(c.right_columns, c.left_columns);
         assert_eq!(c.sort, SortMode::Type);
         assert!(!c.sort_descending);
@@ -327,7 +357,12 @@ mod tests {
         let c = Config {
             left_path: "/tmp".into(),
             right_path: "~/src".into(),
-            right_columns: Columns { name: true, size: false, modified: true, file_type: true },
+            right_columns: Columns {
+                name: true,
+                size: false,
+                modified: true,
+                file_type: true,
+            },
             sort: SortMode::Modified,
             sort_descending: true,
             show_hidden: true,
@@ -459,7 +494,10 @@ mod tests {
         fs::write(&path, broken).unwrap();
         let (c, err) = Config::load_or_init(&path);
         assert_eq!(c, Config::default());
-        assert!(err.is_some(), "a parse error must be reported to the caller");
+        assert!(
+            err.is_some(),
+            "a parse error must be reported to the caller"
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), broken);
     }
 
@@ -473,17 +511,32 @@ mod tests {
             config_dir_from(Some("relative".into()), Some("/plat".into())),
             PathBuf::from("/plat/omegacommander")
         );
-        assert_eq!(config_dir_from(None, Some("/plat".into())), PathBuf::from("/plat/omegacommander"));
+        assert_eq!(
+            config_dir_from(None, Some("/plat".into())),
+            PathBuf::from("/plat/omegacommander")
+        );
         assert!(config_path().ends_with("omegacommander/config.toml"));
     }
 
     #[test]
     fn tilde_expansion() {
         let home = Some(PathBuf::from("/home/u"));
-        assert_eq!(expand_tilde_with("~", home.clone()), PathBuf::from("/home/u"));
-        assert_eq!(expand_tilde_with("~/a/b", home.clone()), PathBuf::from("/home/u/a/b"));
-        assert_eq!(expand_tilde_with("/abs", home.clone()), PathBuf::from("/abs"));
-        assert_eq!(expand_tilde_with("~other", home.clone()), PathBuf::from("~other"));
+        assert_eq!(
+            expand_tilde_with("~", home.clone()),
+            PathBuf::from("/home/u")
+        );
+        assert_eq!(
+            expand_tilde_with("~/a/b", home.clone()),
+            PathBuf::from("/home/u/a/b")
+        );
+        assert_eq!(
+            expand_tilde_with("/abs", home.clone()),
+            PathBuf::from("/abs")
+        );
+        assert_eq!(
+            expand_tilde_with("~other", home.clone()),
+            PathBuf::from("~other")
+        );
         assert_eq!(expand_tilde_with("a/~", home), PathBuf::from("a/~"));
         assert_eq!(expand_tilde_with("~/x", None), PathBuf::from("~/x"));
         if let Some(h) = dirs::home_dir() {
@@ -501,10 +554,19 @@ mod tests {
         let h = Some(home.path().to_path_buf());
 
         assert_eq!(resolve_start_path_with("~/sub", h.clone()), sub);
-        assert_eq!(resolve_start_path_with(sub.to_str().unwrap(), h.clone()), sub);
+        assert_eq!(
+            resolve_start_path_with(sub.to_str().unwrap(), h.clone()),
+            sub
+        );
         assert_eq!(resolve_start_path_with("~", h.clone()), home.path());
-        assert_eq!(resolve_start_path_with("/definitely/not/here", h.clone()), home.path());
-        assert_eq!(resolve_start_path_with(file.to_str().unwrap(), h.clone()), home.path());
+        assert_eq!(
+            resolve_start_path_with("/definitely/not/here", h.clone()),
+            home.path()
+        );
+        assert_eq!(
+            resolve_start_path_with(file.to_str().unwrap(), h.clone()),
+            home.path()
+        );
         assert_eq!(resolve_start_path_with("", h.clone()), home.path());
         assert_eq!(resolve_start_path_with("   ", h), home.path());
         assert!(resolve_start_path_with("/definitely/not/here", None).is_dir());

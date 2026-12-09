@@ -112,7 +112,10 @@ impl Entry {
     /// so only symlinks need an extra `stat`.
     fn from_dir_entry(item: &fs::DirEntry) -> Entry {
         let path = item.path();
-        let link_meta = item.metadata().ok().or_else(|| fs::symlink_metadata(&path).ok());
+        let link_meta = item
+            .metadata()
+            .ok()
+            .or_else(|| fs::symlink_metadata(&path).ok());
         Self::from_link_meta(&path, link_meta)
     }
 
@@ -296,7 +299,11 @@ fn compare_in_group(a: &Entry, b: &Entry, mode: SortMode) -> Ordering {
     match mode {
         SortMode::Type | SortMode::Name => by_name(),
         SortMode::Extension => natural_cmp(&a.extension(), &b.extension()).then_with(by_name),
-        SortMode::Size => a.size.unwrap_or(0).cmp(&b.size.unwrap_or(0)).then_with(by_name),
+        SortMode::Size => a
+            .size
+            .unwrap_or(0)
+            .cmp(&b.size.unwrap_or(0))
+            .then_with(by_name),
         SortMode::Modified => a.modified.cmp(&b.modified).then_with(by_name),
     }
 }
@@ -501,7 +508,10 @@ mod tests {
             file("a.txt", 1, 0),
         ];
         sort_entries(&mut v, SortMode::Type, false);
-        assert_eq!(names(&v), ["..", "alpha", "Zeta", "a.txt", "B2.txt", "b10.txt"]);
+        assert_eq!(
+            names(&v),
+            ["..", "alpha", "Zeta", "a.txt", "B2.txt", "b10.txt"]
+        );
     }
 
     #[test]
@@ -572,7 +582,11 @@ mod tests {
 
     #[test]
     fn list_dir_root_has_no_parent() {
-        let root = if cfg!(windows) { Path::new("C:\\") } else { Path::new("/") };
+        let root = if cfg!(windows) {
+            Path::new("C:\\")
+        } else {
+            Path::new("/")
+        };
         if let Ok(v) = list_dir(root, true) {
             assert!(v.iter().all(|e| !e.is_parent));
         }
@@ -672,7 +686,10 @@ mod tests {
         struct W {
             m: SortMode,
         }
-        let s = toml::to_string(&W { m: SortMode::Extension }).unwrap();
+        let s = toml::to_string(&W {
+            m: SortMode::Extension,
+        })
+        .unwrap();
         assert!(s.contains("\"extension\""));
         let w: W = toml::from_str("m = \"modified\"").unwrap();
         assert_eq!(w.m, SortMode::Modified);

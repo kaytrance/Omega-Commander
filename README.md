@@ -7,7 +7,9 @@ Midnight Commander. It is written in Rust with egui.
 
 ## Features
 
-- Two panes. Tab switches between them.
+- Two panes. Tab switches between them. Ctrl+Left or Ctrl+Right shows the
+  folder under the cursor in the left or right pane. On ".." or a file it
+  shows the current pane's folder instead.
 - Columns you can show or hide per pane. Name, size and modified are on by
   default, and you can add a type column. Right-click a column header to
   change them.
@@ -24,6 +26,9 @@ Midnight Commander. It is written in Rust with egui.
 - Quick view (Shift+F3): the other pane previews the file or folder under the
   cursor. Text and binary files show as in the viewer, images are scaled to
   fit, and folders show their file count and total size.
+- Enter on a file opens it with the program set for its extension in
+  `[open_with]`, otherwise with the desktop's default application. On Linux
+  and macOS, Enter runs executable programs and `#!` scripts.
 - `+` and `-` mark and unmark by pattern, such as `*.jpg;*.png`. Ctrl+A and
   Ctrl+D mark and unmark everything.
 - Copy, move, delete, find, extract and pack run on a background thread with
@@ -122,6 +127,15 @@ font_size = 14.0
 ui_theme = "wal"
 # Optional override for the wal palette file.
 # wal_colors_path = "~/.cache/wal/colors.json"
+
+# Programs that Enter uses, by file extension. A key can list several
+# extensions separated by commas. The file path replaces %f, or is appended
+# when the command has no %f. Files without a rule open with the desktop's
+# default application.
+[open_with]
+# pdf = "evince"
+# "jpg,png,webp" = "imv"
+# "tar.gz" = "file-roller %f"
 
 [left_columns]
 name = true        # always shown

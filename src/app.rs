@@ -17,7 +17,9 @@ use crate::config::{self, Config};
 use crate::entries;
 use crate::icons;
 use crate::launch;
-use crate::ops::{self, ConflictChoice, ConflictPolicy, FindMessage, FindQuery, OpHandle, OpMessage, Progress};
+use crate::ops::{
+    self, ConflictChoice, ConflictPolicy, FindMessage, FindQuery, OpHandle, OpMessage, Progress,
+};
 use crate::pane::{EnterResult, Pane, PaneOutput};
 use crate::quickview::QuickView;
 use crate::theme::{self, Palette, PaletteSource, PaneColors, THEMES, WAL_THEME};
@@ -177,7 +179,10 @@ impl OmegaApp {
     ) -> Self {
         let mut app = Self::with_context(&cc.egui_ctx, config, config::config_path());
         if let Some(e) = config_error {
-            app.set_status(format!("{e}; using defaults, settings will not be saved"), true);
+            app.set_status(
+                format!("{e}; using defaults, settings will not be saved"),
+                true,
+            );
             app.config_error = Some(e);
         }
         app
@@ -195,7 +200,9 @@ impl OmegaApp {
         );
         let font_error = match (&ui_font, ui_loaded) {
             (Some(Err(e)), _) => Some(format!("{e}; using Hack")),
-            (Some(Ok(p)), false) => Some(format!("ui_font {} is not usable; using Hack", p.display())),
+            (Some(Ok(p)), false) => {
+                Some(format!("ui_font {} is not usable; using Hack", p.display()))
+            }
             _ => None,
         };
         apply_font_size(ctx, config.font_size);
@@ -265,7 +272,10 @@ impl OmegaApp {
             );
         }
         if !app.nerd && app.status.is_none() {
-            app.set_status("No Nerd Font found: install one or set font_path for file icons", false);
+            app.set_status(
+                "No Nerd Font found: install one or set font_path for file icons",
+                false,
+            );
         }
         app
     }
@@ -396,7 +406,9 @@ impl OmegaApp {
 
     /// Opens favourite `i` in the active pane. Returns whether it worked.
     fn open_favourite(&mut self, i: usize) -> bool {
-        let Some(fav) = self.config.favourites.get(i) else { return false };
+        let Some(fav) = self.config.favourites.get(i) else {
+            return false;
+        };
         let dir = config::expand_tilde(fav);
         match self.panes[self.active].navigate(&dir, None) {
             Ok(()) => true,
@@ -422,7 +434,7 @@ impl OmegaApp {
             EnterResult::OpenFile(path) => {
                 if let Some(index) = self.panes[self.active].archive_index() {
                     self.open_from_archive(index, &path);
-                } else if let Err(e) = launch::open_with_system(&path) {
+                } else if let Err(e) = launch::open_file(&self.config, &path) {
                     self.set_status(e, true);
                 }
             }
@@ -438,10 +450,13 @@ impl OmegaApp {
     /// Extracts a file from the active pane's archive to a temp folder, then
     /// opens it with the system opener.
     fn open_from_archive(&mut self, index: Arc<archive::Index>, path: &Path) {
-        let Some(member) = archive::member_of(&index.archive, path) else { return };
+        let Some(member) = archive::member_of(&index.archive, path) else {
+            return;
+        };
         let dir = std::env::temp_dir().join(format!("omegacommander-{}", std::process::id()));
         let dst = dir.join(display_name(path));
-        let handle = ops::spawn_extract(index, vec![member], dst.clone(), ConflictPolicy::Overwrite);
+        let handle =
+            ops::spawn_extract(index, vec![member], dst.clone(), ConflictPolicy::Overwrite);
         self.start_op(handle, format!("Extracting {}", display_name(path)), None);
         if let Some(op) = self.op.as_mut() {
             op.open_after = Some(dst);
@@ -454,7 +469,10 @@ impl OmegaApp {
         if self.panes[self.active].archive_index().is_none() {
             return false;
         }
-        self.set_status(format!("{what}: archives are read-only. F5 extracts files"), true);
+        self.set_status(
+            format!("{what}: archives are read-only. F5 extracts files"),
+            true,
+        );
         true
     }
 
@@ -501,7 +519,11 @@ impl OmegaApp {
         let in_archive = self.panes[self.active].archive_index().is_some();
         let other_in_archive = self.panes[1 - self.active].archive_index().is_some();
         if in_archive && kind != TransferKind::Copy {
-            let what = if kind == TransferKind::Pack { "Pack" } else { "Move" };
+            let what = if kind == TransferKind::Pack {
+                "Pack"
+            } else {
+                "Move"
+            };
             self.refuse_in_archive(what);
             return;
         }
@@ -515,8 +537,12 @@ impl OmegaApp {
         if kind == TransferKind::Pack {
             let base = match sources.as_slice() {
                 [one] if one.is_dir() => display_name(one),
-                [one] => one.file_stem().map_or_else(|| display_name(one), |s| s.to_string_lossy().into_owned()),
-                _ => here.file_name().map_or("archive".to_string(), |n| n.to_string_lossy().into_owned()),
+                [one] => one
+                    .file_stem()
+                    .map_or_else(|| display_name(one), |s| s.to_string_lossy().into_owned()),
+                _ => here
+                    .file_name()
+                    .map_or("archive".to_string(), |n| n.to_string_lossy().into_owned()),
             };
             let dir = if other_in_archive { &here } else { &other };
             let target = dir.join(format!("{base}.zip")).display().to_string();
@@ -529,7 +555,10 @@ impl OmegaApp {
             return;
         }
         if other_in_archive && !rename_in_place {
-            self.set_status("Cannot copy or move into an archive. Alt+F5 packs files into a new one", true);
+            self.set_status(
+                "Cannot copy or move into an archive. Alt+F5 packs files into a new one",
+                true,
+            );
             return;
         }
         let target = if sources.len() == 1 && (rename_in_place || other == here) {
@@ -559,14 +588,20 @@ impl OmegaApp {
         let mut target_path = config::expand_tilde(target);
         // Keep a trailing separator: it tells ops the target is a directory.
         if (target.ends_with('/') || target.ends_with(std::path::MAIN_SEPARATOR))
-            && !target_path.as_os_str().to_string_lossy().ends_with(['/', std::path::MAIN_SEPARATOR])
+            && !target_path
+                .as_os_str()
+                .to_string_lossy()
+                .ends_with(['/', std::path::MAIN_SEPARATOR])
         {
             let mut s = target_path.into_os_string();
             s.push(std::path::MAIN_SEPARATOR_STR);
             target_path = PathBuf::from(s);
         }
         if archive::split(&target_path).is_some() {
-            self.set_status("Cannot write into an archive. Alt+F5 packs files into a new one", true);
+            self.set_status(
+                "Cannot write into an archive. Alt+F5 packs files into a new one",
+                true,
+            );
             return;
         }
         let policy = if self.config.confirm_overwrite {
@@ -594,9 +629,15 @@ impl OmegaApp {
                     .iter()
                     .filter_map(|s| archive::member_of(&index.archive, s))
                     .collect();
-                (ops::spawn_extract(index, members, target_path, policy), "Extracting")
+                (
+                    ops::spawn_extract(index, members, target_path, policy),
+                    "Extracting",
+                )
             }
-            (TransferKind::Copy, None) => (ops::spawn_copy_with(sources, target_path, policy), "Copying"),
+            (TransferKind::Copy, None) => (
+                ops::spawn_copy_with(sources, target_path, policy),
+                "Copying",
+            ),
             _ => (ops::spawn_move_with(sources, target_path, policy), "Moving"),
         };
         self.start_op(handle, format!("{verb} {n} item(s)"), select_after);
@@ -671,7 +712,11 @@ impl OmegaApp {
 
     fn start_delete(&mut self, sources: Vec<PathBuf>, to_trash: bool) {
         let n = sources.len();
-        let verb = if to_trash { "Moving to trash" } else { "Deleting" };
+        let verb = if to_trash {
+            "Moving to trash"
+        } else {
+            "Deleting"
+        };
         self.start_op(
             ops::spawn_delete(sources, to_trash),
             format!("{verb} {n} item(s)"),
@@ -711,7 +756,10 @@ impl OmegaApp {
         op.handle.request_cancel();
         op.cancel_requested = true;
         self.close_after_op = true;
-        self.set_status("Cancelling the operation, the window closes when it stops", false);
+        self.set_status(
+            "Cancelling the operation, the window closes when it stops",
+            false,
+        );
     }
 
     fn quit(&self, ctx: &egui::Context) {
@@ -777,6 +825,19 @@ impl OmegaApp {
         }
     }
 
+    /// Ctrl+Left / Ctrl+Right: shows the folder under the active pane's cursor
+    /// in the `target` pane, or the active pane's own folder when the cursor
+    /// is on ".." or a file. Does nothing when `target` is the active pane.
+    fn cmd_open_in(&mut self, target: usize) {
+        if target == self.active {
+            return;
+        }
+        let dir = self.panes[self.active].folder_at_cursor();
+        if let Err(e) = self.panes[target].navigate(&dir, None) {
+            self.set_status(e, true);
+        }
+    }
+
     fn run_action(&mut self, ctx: &egui::Context, a: Action) {
         let i = self.active;
         match a {
@@ -803,6 +864,7 @@ impl OmegaApp {
                     self.set_status(e, false);
                 }
             }
+            Action::OpenIn(target) => self.cmd_open_in(target),
             Action::Mark => self.panes[i].toggle_mark(),
             Action::MarkAndSize => self.panes[i].mark_and_size(),
             Action::Favourites => self.dialog = Some(Dialog::Favourites { selected: 0 }),
@@ -895,7 +957,7 @@ impl OmegaApp {
             if let Some(path) = &op.open_after {
                 if failed == 0
                     && !cancelled
-                    && let Err(e) = launch::open_with_system(path)
+                    && let Err(e) = launch::open_file(&self.config, path)
                 {
                     self.set_status(e, true);
                 }
@@ -932,10 +994,7 @@ impl OmegaApp {
                 if op.errors.len() > MAX_ERRORS_SHOWN {
                     lines.push(format!("… and {} more", op.errors.len() - MAX_ERRORS_SHOWN));
                 }
-                self.dialog = Some(Dialog::Message {
-                    title: msg,
-                    lines,
-                });
+                self.dialog = Some(Dialog::Message { title: msg, lines });
             }
         } else {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1027,11 +1086,9 @@ impl OmegaApp {
                 let on = enabled && binding.is_some();
                 // A child UI placed in the already allocated row: it takes no
                 // space in the parent, so the bar stays one row high.
-                let mut cell = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(slot)
-                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                );
+                let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                ));
                 if cell.add_enabled(on, btn).clicked() {
                     clicked = binding.map(|(_, action)| action);
                 }
@@ -1097,9 +1154,12 @@ impl OmegaApp {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.dialog.take() else { return };
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
         let mut keep = true;
-        let enter = |ctx: &egui::Context| ctx.input_mut(|i| take_key(i, Modifiers::NONE, Key::Enter));
+        let enter =
+            |ctx: &egui::Context| ctx.input_mut(|i| take_key(i, Modifiers::NONE, Key::Enter));
         let modal = egui::Modal::new(Id::unique("omega_dialog"));
         match &mut dialog {
             Dialog::Transfer {
@@ -1114,7 +1174,10 @@ impl OmegaApp {
                     let (verb, to) = match kind {
                         TransferKind::Copy => ("Copy", "to:"),
                         TransferKind::Move => ("Move / rename", "to:"),
-                        TransferKind::Pack => ("Pack", "into the archive (.zip, .tar, .tar.gz or .tar.bz2):"),
+                        TransferKind::Pack => (
+                            "Pack",
+                            "into the archive (.zip, .tar, .tar.gz or .tar.bz2):",
+                        ),
                     };
                     ui.heading(verb);
                     ui.label(describe_sources(sources));
@@ -1189,7 +1252,11 @@ impl OmegaApp {
                 let mut go = false;
                 let resp = modal.show(ctx, |ui| {
                     ui.set_width(420.0);
-                    ui.heading(if *mark { "Mark by pattern" } else { "Unmark by pattern" });
+                    ui.heading(if *mark {
+                        "Mark by pattern"
+                    } else {
+                        "Unmark by pattern"
+                    });
                     ui.label("Masks separated by ;, for example *.jpg;*.png");
                     let mut out = egui::TextEdit::singleline(pattern)
                         .desired_width(f32::INFINITY)
@@ -1249,7 +1316,11 @@ impl OmegaApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let label = if *to_trash { "Move to trash (Enter)" } else { "Delete (Enter)" };
+                        let label = if *to_trash {
+                            "Move to trash (Enter)"
+                        } else {
+                            "Delete (Enter)"
+                        };
                         if ui.button(label).clicked() {
                             go = true;
                         }
@@ -1273,11 +1344,13 @@ impl OmegaApp {
                 let resp = modal.show(ctx, |ui| {
                     ui.set_width(560.0);
                     ui.heading(title.as_str());
-                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        for l in lines.iter() {
-                            ui.label(RichText::new(l).color(ui.visuals().error_fg_color));
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for l in lines.iter() {
+                                ui.label(RichText::new(l).color(ui.visuals().error_fg_color));
+                            }
+                        });
                     ui.add_space(6.0);
                     if ui.button("Close (Enter)").clicked() {
                         keep = false;
@@ -1314,30 +1387,35 @@ impl OmegaApp {
                     if count == 0 {
                         ui.label("No favourites yet.");
                     }
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for (i, fav) in self.config.favourites.iter().enumerate() {
-                            // add_sized would center the text; a full-width
-                            // min_size keeps the list's left alignment.
-                            let r = ui.add(
-                                egui::Button::selectable(*selected == i, fav.as_str())
-                                    .truncate()
-                                    .min_size(vec2(ui.available_width(), 0.0)),
-                            );
-                            if (up || down) && *selected == i {
-                                r.scroll_to_me(None);
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for (i, fav) in self.config.favourites.iter().enumerate() {
+                                // add_sized would center the text; a full-width
+                                // min_size keeps the list's left alignment.
+                                let r = ui.add(
+                                    egui::Button::selectable(*selected == i, fav.as_str())
+                                        .truncate()
+                                        .min_size(vec2(ui.available_width(), 0.0)),
+                                );
+                                if (up || down) && *selected == i {
+                                    r.scroll_to_me(None);
+                                }
+                                if r.clicked() {
+                                    *selected = i;
+                                }
+                                if r.double_clicked() {
+                                    open = Some(i);
+                                }
                             }
-                            if r.clicked() {
-                                *selected = i;
-                            }
-                            if r.double_clicked() {
-                                open = Some(i);
-                            }
-                        }
-                    });
+                        });
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("Active pane: {active_path}")).weak());
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(count > 0, egui::Button::new("Go (Enter)")).clicked() {
+                        if ui
+                            .add_enabled(count > 0, egui::Button::new("Go (Enter)"))
+                            .clicked()
+                        {
                             open = Some(*selected);
                             clicked_button = true;
                         }
@@ -1345,7 +1423,10 @@ impl OmegaApp {
                             add = true;
                             clicked_button = true;
                         }
-                        if ui.add_enabled(count > 0, egui::Button::new("Remove (Del)")).clicked() {
+                        if ui
+                            .add_enabled(count > 0, egui::Button::new("Remove (Del)"))
+                            .clicked()
+                        {
                             remove = true;
                             clicked_button = true;
                         }
@@ -1385,7 +1466,8 @@ impl OmegaApp {
             Dialog::Help { tab } => {
                 let (close_key, left, right) = ctx.input_mut(|i| {
                     (
-                        take_key(i, Modifiers::NONE, Key::F1) | take_key(i, Modifiers::NONE, Key::Enter),
+                        take_key(i, Modifiers::NONE, Key::F1)
+                            | take_key(i, Modifiers::NONE, Key::Enter),
                         take_key(i, Modifiers::NONE, Key::ArrowLeft),
                         take_key(i, Modifiers::NONE, Key::ArrowRight),
                     )
@@ -1410,7 +1492,10 @@ impl OmegaApp {
                     });
                     ui.horizontal(|ui| {
                         for (i, (title, _)) in HELP_TABS.iter().enumerate() {
-                            if ui.add(egui::Button::selectable(*tab == i, *title)).clicked() {
+                            if ui
+                                .add(egui::Button::selectable(*tab == i, *title))
+                                .clicked()
+                            {
                                 *tab = i;
                             }
                         }
@@ -1575,9 +1660,7 @@ impl OmegaApp {
             } else {
                 0.0
             };
-            ui.add(
-                egui::Label::new(RichText::new(&p.current_file).monospace()).truncate(),
-            );
+            ui.add(egui::Label::new(RichText::new(&p.current_file).monospace()).truncate());
             ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).show_percentage());
             ui.label(format!(
                 "{} / {} items, {} / {}",
@@ -1828,7 +1911,10 @@ impl OmegaApp {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let t = format!("OmegaCommander - {}", config::tilde_path(&self.panes[self.active].path));
+        let t = format!(
+            "OmegaCommander - {}",
+            config::tilde_path(&self.panes[self.active].path)
+        );
         if t != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(t.clone()));
             self.title = t;
@@ -1859,7 +1945,10 @@ fn quick_filter_key(pane: &mut Pane, e: &Event) -> bool {
             true
         }
         Event::Key {
-            key, modifiers, pressed, ..
+            key,
+            modifiers,
+            pressed,
+            ..
         } if !modifiers.ctrl && !modifiers.alt && !modifiers.command => match key {
             Key::Backspace if !modifiers.shift => {
                 if *pressed {
@@ -1893,6 +1982,8 @@ enum Action {
     Enter,
     Up,
     Back,
+    /// Show a folder in pane 0 (left) or 1 (right); see [`OmegaApp::cmd_open_in`].
+    OpenIn(usize),
     Mark,
     MarkAndSize,
     Favourites,
@@ -2041,9 +2132,16 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
                     ("Up / Down", "Move the cursor"),
                     ("PgUp / PgDn", "Move a page"),
                     ("Home / End", "Go to the first / last entry"),
-                    ("Enter", "Open a folder or archive, or open a file with its default application"),
+                    (
+                        "Enter",
+                        "Open a folder or archive, or open a file with its default application",
+                    ),
                     ("Backspace, Ctrl+PgUp", "Go to the parent folder"),
                     ("Alt+Left", "Go back to the previous folder"),
+                    (
+                        "Ctrl+Left / Ctrl+Right",
+                        "Show the folder under the cursor, or this pane's folder, in the left / right pane",
+                    ),
                     ("Ctrl+R", "Reload the pane"),
                     ("F10", "Quit"),
                 ],
@@ -2051,13 +2149,25 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
             (
                 "Mouse",
                 &[
-                    ("Click", "Move the cursor; a click in the other pane makes it active"),
+                    (
+                        "Click",
+                        "Move the cursor; a click in the other pane makes it active",
+                    ),
                     ("Double-click", "Same as Enter"),
                     ("Ctrl+click", "Mark or unmark"),
                     ("Click the path bar", "Type a path to go to"),
-                    ("Click a column header", "Sort by it; click again to reverse"),
-                    ("Right-click a header", "Columns, sort order and hidden files"),
-                    ("Function key bar", "Click a key; hold Alt, Shift or Ctrl to see its other layers"),
+                    (
+                        "Click a column header",
+                        "Sort by it; click again to reverse",
+                    ),
+                    (
+                        "Right-click a header",
+                        "Columns, sort order and hidden files",
+                    ),
+                    (
+                        "Function key bar",
+                        "Click a key; hold Alt, Shift or Ctrl to see its other layers",
+                    ),
                 ],
             ),
         ],
@@ -2069,20 +2179,35 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
                 "Marking",
                 &[
                     ("Insert", "Mark or unmark the entry and move down"),
-                    ("Space", "Same as Insert; on a folder, also computes its total size"),
+                    (
+                        "Space",
+                        "Same as Insert; on a folder, also computes its total size",
+                    ),
                     ("Shift+Up / Shift+Down", "Mark while moving"),
                     ("Ctrl+A", "Mark all"),
                     ("Ctrl+D", "Unmark all"),
-                    ("+ / -", "Mark / unmark by pattern, such as *.jpg;*.png (*.* is everything)"),
+                    (
+                        "+ / -",
+                        "Mark / unmark by pattern, such as *.jpg;*.png (*.* is everything)",
+                    ),
                     ("*", "Invert marks"),
                 ],
             ),
             (
                 "Quick filter",
                 &[
-                    ("A letter or digit", "Start a filter: \"va\" shows names starting with va"),
-                    ("* and ?", "Wildcards: \"*va*\", \"va*.jp*\", \"*.png\" (whole name)"),
-                    ("Backspace", "Delete a filter character (the filter stays open when empty)"),
+                    (
+                        "A letter or digit",
+                        "Start a filter: \"va\" shows names starting with va",
+                    ),
+                    (
+                        "* and ?",
+                        "Wildcards: \"*va*\", \"va*.jp*\", \"*.png\" (whole name)",
+                    ),
+                    (
+                        "Backspace",
+                        "Delete a filter character (the filter stays open when empty)",
+                    ),
                     ("Esc", "Close the filter; changing folder closes it too"),
                 ],
             ),
@@ -2095,28 +2220,46 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
                 "Function keys",
                 &[
                     ("F1", "This help"),
-                    ("F2", "Favourites: jump to a saved folder, add the current one, remove entries"),
+                    (
+                        "F2",
+                        "Favourites: jump to a saved folder, add the current one, remove entries",
+                    ),
                     ("F3", "View the file (text or hex); on a folder, open it"),
                     ("F4", "Edit the file in the external editor"),
                     ("F5", "Copy to the other pane; in an archive, extract"),
-                    ("Alt+F5", "Pack the selection into a new .zip, .tar, .tar.gz or .tar.bz2"),
-                    ("F6", "Move to the other pane, or rename by editing the target"),
+                    (
+                        "Alt+F5",
+                        "Pack the selection into a new .zip, .tar, .tar.gz or .tar.bz2",
+                    ),
+                    (
+                        "F6",
+                        "Move to the other pane, or rename by editing the target",
+                    ),
                     ("Shift+F6", "Rename in place"),
                     ("F7", "Create a folder (a/b/c creates nested folders)"),
                     ("Alt+F7", "Find files by name and, optionally, by content"),
                     ("F8, Delete", "Move to trash, after confirming"),
-                    ("Shift+F8, Shift+Delete", "Delete permanently, after confirming"),
+                    (
+                        "Shift+F8, Shift+Delete",
+                        "Delete permanently, after confirming",
+                    ),
                     ("F10", "Quit"),
                 ],
             ),
             (
                 "Archives",
                 &[
-                    ("Formats", ".zip, .7z, .rar, .arj, .tar, .tar.gz, .tgz, .tar.bz2, .tbz2"),
+                    (
+                        "Formats",
+                        ".zip, .7z, .rar, .arj, .tar, .tar.gz, .tgz, .tar.bz2, .tbz2",
+                    ),
                     ("Enter on an archive", "Browse it like a folder (read-only)"),
                     ("F5", "Extract the selection to the other pane"),
                     ("F3, Shift+F3", "View a file inside without extracting it"),
-                    ("Enter on a file inside", "Extract it to a temp folder and open it"),
+                    (
+                        "Enter on a file inside",
+                        "Extract it to a temp folder and open it",
+                    ),
                     ("Backspace at the top", "Leave the archive"),
                 ],
             ),
@@ -2128,13 +2271,22 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
             (
                 "View and sorting",
                 &[
-                    ("Shift+F3", "Quick view: the other pane previews the file or folder under the cursor"),
-                    ("Ctrl+F1, Ctrl+H", "Show or hide hidden files in both panes (shown faded)"),
+                    (
+                        "Shift+F3",
+                        "Quick view: the other pane previews the file or folder under the cursor",
+                    ),
+                    (
+                        "Ctrl+F1, Ctrl+H",
+                        "Show or hide hidden files in both panes (shown faded)",
+                    ),
                     ("Ctrl+F3", "Sort by type (folders first, then names)"),
                     ("Ctrl+F4", "Sort by extension"),
                     ("Ctrl+F5", "Sort by modification time"),
                     ("Ctrl+F6", "Sort by size"),
-                    ("Ctrl+F10", "Preview UI themes with Up / Down, Enter to save, Esc to cancel"),
+                    (
+                        "Ctrl+F10",
+                        "Preview UI themes with Up / Down, Enter to save, Esc to cancel",
+                    ),
                 ],
             ),
             (
@@ -2156,7 +2308,10 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
                 &[
                     ("Enter / Esc", "Confirm / cancel"),
                     ("Esc during copy, move or delete", "Cancel the operation"),
-                    ("O, S, A, L", "When a file exists: overwrite, skip, overwrite all, skip all"),
+                    (
+                        "O, S, A, L",
+                        "When a file exists: overwrite, skip, overwrite all, skip all",
+                    ),
                 ],
             ),
             (
@@ -2169,7 +2324,10 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
             (
                 "Mark by pattern (+ / -)",
                 &[
-                    ("*.jpg;*.png", "Masks separated by ;, matched against whole names"),
+                    (
+                        "*.jpg;*.png",
+                        "Masks separated by ;, matched against whole names",
+                    ),
                     ("Files only", "Leave folders alone (on by default)"),
                 ],
             ),
@@ -2177,8 +2335,14 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
                 "Find (Alt+F7)",
                 &[
                     ("Enter in a text field", "Start the search"),
-                    ("Up / Down, Enter", "Pick a result and open its folder with the cursor on it"),
-                    ("*.rs, a?c, [ab]*", "Glob patterns; other text matches part of the name"),
+                    (
+                        "Up / Down, Enter",
+                        "Pick a result and open its folder with the cursor on it",
+                    ),
+                    (
+                        "*.rs, a?c, [ab]*",
+                        "Glob patterns; other text matches part of the name",
+                    ),
                 ],
             ),
         ],
@@ -2196,7 +2360,7 @@ fn main_key_bindings() -> Vec<(Modifiers, Key, Action)> {
     let shift = Modifiers::SHIFT;
     let alt = Modifiers::ALT;
     let cmd = Modifiers::COMMAND;
-vec![
+    vec![
         (none, Key::Tab, Action::SwitchPane),
         (none, Key::ArrowUp, Action::Move(-1)),
         (none, Key::ArrowDown, Action::Move(1)),
@@ -2210,6 +2374,8 @@ vec![
         (none, Key::Backspace, Action::Up),
         (cmd, Key::PageUp, Action::Up),
         (alt, Key::ArrowLeft, Action::Back),
+        (cmd, Key::ArrowLeft, Action::OpenIn(0)),
+        (cmd, Key::ArrowRight, Action::OpenIn(1)),
         (none, Key::Insert, Action::Mark),
         (none, Key::Space, Action::MarkAndSize),
         (cmd, Key::A, Action::MarkAll),
@@ -2221,7 +2387,7 @@ vec![
         (cmd, Key::H, Action::ToggleHidden),
         (none, Key::Delete, Action::Delete),
         (shift, Key::Delete, Action::DeletePermanent),
-]
+    ]
 }
 
 const FKEYS: [Key; 10] = [
@@ -2287,11 +2453,26 @@ fn fkey_binding(mods: Modifiers, n: usize) -> Option<(&'static str, Action)> {
 fn apply_font_size(ctx: &egui::Context, size: f32) {
     use egui::FontFamily;
     ctx.all_styles_mut(|style| {
-        style.text_styles.insert(TextStyle::Body, egui::FontId::new(size, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Button, egui::FontId::new(size, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Monospace, egui::FontId::new(size, FontFamily::Monospace));
-        style.text_styles.insert(TextStyle::Small, egui::FontId::new(size * 0.8, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Heading, egui::FontId::new(size * 1.35, FontFamily::Proportional));
+        style.text_styles.insert(
+            TextStyle::Body,
+            egui::FontId::new(size, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Button,
+            egui::FontId::new(size, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            egui::FontId::new(size, FontFamily::Monospace),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            egui::FontId::new(size * 0.8, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Heading,
+            egui::FontId::new(size * 1.35, FontFamily::Proportional),
+        );
     });
 }
 
@@ -2339,7 +2520,11 @@ fn describe_sources(sources: &[PathBuf]) -> String {
 fn describe_file(p: &Path) -> String {
     match std::fs::symlink_metadata(p) {
         Ok(m) => {
-            let size = if m.is_dir() { "<DIR>".to_string() } else { entries::format_size(m.len()) };
+            let size = if m.is_dir() {
+                "<DIR>".to_string()
+            } else {
+                entries::format_size(m.len())
+            };
             let time = m.modified().map(entries::format_time).unwrap_or_default();
             format!("{size}, {time}")
         }
@@ -2399,11 +2584,22 @@ mod tests {
         assert_eq!(label(Modifiers::SHIFT, 6), Some("Rename"));
         // A combination without its own layer binds nothing.
         assert_eq!(label(Modifiers::ALT | Modifiers::SHIFT, 7), None);
-        assert!(matches!(fkey_binding(Modifiers::ALT, 7), Some((_, Action::Find))));
+        assert!(matches!(
+            fkey_binding(Modifiers::ALT, 7),
+            Some((_, Action::Find))
+        ));
         // What egui actually reports for a held Ctrl on Linux/Windows, and
         // for Cmd on macOS.
-        let linux_ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
-        let mac_cmd = Modifiers { mac_cmd: true, command: true, ..Default::default() };
+        let linux_ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let mac_cmd = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Default::default()
+        };
         assert_eq!(label(linux_ctrl, 3), Some("By type"));
         assert_eq!(label(linux_ctrl, 10), Some("Themes"));
         assert_eq!(label(mac_cmd, 6), Some("By size"));
@@ -2412,11 +2608,18 @@ mod tests {
 
     #[test]
     fn ctrl_as_egui_reports_it_matches_command_bindings() {
-        let linux_ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let linux_ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
         assert!(same_mods(linux_ctrl, Modifiers::COMMAND));
         assert!(same_mods(Modifiers::CTRL, Modifiers::COMMAND));
         assert!(!same_mods(linux_ctrl, Modifiers::NONE));
-        assert!(!same_mods(linux_ctrl | Modifiers::SHIFT, Modifiers::COMMAND));
+        assert!(!same_mods(
+            linux_ctrl | Modifiers::SHIFT,
+            Modifiers::COMMAND
+        ));
     }
 
     #[test]
@@ -2450,7 +2653,11 @@ mod tests {
             Some(t.path().join("b.txt"))
         );
         // Trailing separator: a directory to create.
-        let new_dir = format!("{}{}", t.path().join("new").display(), std::path::MAIN_SEPARATOR);
+        let new_dir = format!(
+            "{}{}",
+            t.path().join("new").display(),
+            std::path::MAIN_SEPARATOR
+        );
         assert_eq!(
             predict_destination(std::slice::from_ref(&src), Path::new(&new_dir)),
             Some(t.path().join("new").join("a.txt"))
@@ -2680,6 +2887,7 @@ mod tests {
                 Key::ArrowUp => "Up",
                 Key::ArrowDown => "Down",
                 Key::ArrowLeft => "Left",
+                Key::ArrowRight => "Right",
                 Key::PageUp => "PgUp",
                 Key::PageDown => "PgDn",
                 Key::Plus => "+",
@@ -2687,10 +2895,46 @@ mod tests {
                 k => k.name(),
             };
             // Shift+= is how most layouts type "+".
-            let prefix = if key == Key::Plus { "" } else { mods_prefix(mods) };
+            let prefix = if key == Key::Plus {
+                ""
+            } else {
+                mods_prefix(mods)
+            };
             let full = format!("{prefix}{name}");
             assert!(listed.contains(&full.as_str()), "{full} missing from help");
         }
+    }
+
+    #[test]
+    fn ui_ctrl_arrows_open_folder_in_other_pane() {
+        let mut h = Harness::new();
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        // Left pane, cursor on "..": the right pane shows the left's folder.
+        h.press_mod(Key::ArrowRight, ctrl);
+        assert_eq!(h.app.panes[1].path, h.left());
+        assert_eq!(h.app.active, 0);
+        // Cursor on "sub": the right pane shows its contents.
+        h.app.panes[0].select_name("sub");
+        h.press_mod(Key::ArrowRight, ctrl);
+        assert_eq!(h.app.panes[1].path, h.left().join("sub"));
+        // Cursor on a file: the pane's own folder.
+        h.app.panes[0].select_name("a.txt");
+        h.press_mod(Key::ArrowRight, ctrl);
+        assert_eq!(h.app.panes[1].path, h.left());
+        // Ctrl+Left targets the active pane itself, so nothing happens.
+        h.app.panes[0].select_name("sub");
+        h.press_mod(Key::ArrowLeft, ctrl);
+        assert_eq!(h.app.panes[0].path, h.left());
+        // From the right pane, Ctrl+Left fills the left pane.
+        h.app.panes[1].navigate(&h.right(), None).unwrap();
+        h.press(Key::Tab);
+        h.press_mod(Key::ArrowLeft, ctrl);
+        assert_eq!(h.app.panes[0].path, h.right());
+        assert_eq!(h.app.active, 1);
     }
 
     #[test]
@@ -2716,7 +2960,10 @@ mod tests {
         let mut height = 0.0;
         let mut row = 0.0;
         let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 400.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(700.0, 400.0),
+            )),
             ..Default::default()
         };
         let app = &mut h.app;
@@ -2727,7 +2974,10 @@ mod tests {
             height = ui.min_rect().bottom() - top;
         });
         out.textures_delta.clear();
-        assert!(height <= row + 1.0, "bar is {height} px high, one row is {row}");
+        assert!(
+            height <= row + 1.0,
+            "bar is {height} px high, one row is {row}"
+        );
     }
 
     #[test]
@@ -2738,8 +2988,11 @@ mod tests {
         }
         h.frame(vec![key(Key::R, Modifiers::COMMAND)]);
         let shown = |h: &Harness| {
-            let mut v: Vec<String> =
-                h.app.panes[0].entries.iter().map(|e| e.name.clone()).collect();
+            let mut v: Vec<String> = h.app.panes[0]
+                .entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
             v.sort();
             v
         };
@@ -2755,7 +3008,10 @@ mod tests {
         assert_eq!(h.app.panes[0].filter(), Some(""));
         assert_eq!(h.app.panes[0].path, h.left());
         h.type_text("*va*");
-        assert_eq!(shown(&h), ["..", "Varu.txt", "avad.txt", "va.jpeg", "zzva.pic"]);
+        assert_eq!(
+            shown(&h),
+            ["..", "Varu.txt", "avad.txt", "va.jpeg", "zzva.pic"]
+        );
         assert!(h.app.panes[0].marked.is_empty());
 
         // Marks on rows the filter hides are left out of operations.
@@ -2797,7 +3053,11 @@ mod tests {
     fn ui_ctrl_r_refreshes_with_linux_modifiers() {
         let mut h = Harness::new();
         fs::write(h.left().join("new.txt"), b"x").unwrap();
-        let linux_ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let linux_ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
         h.press_mod(Key::R, linux_ctrl);
         assert!(h.app.panes[0].entries.iter().any(|e| e.name == "new.txt"));
     }
@@ -2810,10 +3070,21 @@ mod tests {
         let has = |h: &Harness, pane: usize, name: &str| {
             h.app.panes[pane].entries.iter().any(|e| e.name == name)
         };
-        let linux_ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let linux_ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
         h.press_mod(Key::F1, linux_ctrl);
         assert!(has(&h, 0, ".dot") && has(&h, 1, ".dot2"));
-        assert!(h.app.panes[0].entries.iter().find(|e| e.name == ".dot").unwrap().hidden);
+        assert!(
+            h.app.panes[0]
+                .entries
+                .iter()
+                .find(|e| e.name == ".dot")
+                .unwrap()
+                .hidden
+        );
         // The startup default in the config is left alone.
         assert!(!h.app.config.show_hidden);
         h.press_mod(Key::F1, linux_ctrl);
@@ -2968,7 +3239,10 @@ mod tests {
         h.press(Key::F8);
         assert!(matches!(
             h.app.dialog,
-            Some(Dialog::Delete { to_trash: false, .. })
+            Some(Dialog::Delete {
+                to_trash: false,
+                ..
+            })
         ));
         h.press(Key::Enter);
         h.wait_op();
@@ -3121,7 +3395,10 @@ mod tests {
         fs::write(h.left().join("c.rs"), b"x").unwrap();
         h.frame(vec![key(Key::R, Modifiers::COMMAND)]);
         h.press(Key::Plus);
-        assert!(matches!(h.app.dialog, Some(Dialog::Select { mark: true, .. })));
+        assert!(matches!(
+            h.app.dialog,
+            Some(Dialog::Select { mark: true, .. })
+        ));
         // The remembered "*" is selected, so typing replaces it.
         h.type_text("*.txt");
         h.press(Key::Enter);
@@ -3152,16 +3429,30 @@ mod tests {
         assert_eq!(h.app.panes[0].path, z);
         // Changing the archive is refused.
         h.app.panes[0].select_name("docs");
-        for (k, m) in [(Key::F8, Modifiers::NONE), (Key::F6, Modifiers::NONE), (Key::F7, Modifiers::NONE), (Key::F5, Modifiers::ALT)] {
+        for (k, m) in [
+            (Key::F8, Modifiers::NONE),
+            (Key::F6, Modifiers::NONE),
+            (Key::F7, Modifiers::NONE),
+            (Key::F5, Modifiers::ALT),
+        ] {
             h.press_mod(k, m);
             assert!(h.app.dialog.is_none(), "{k:?} opened a dialog");
             assert!(h.app.status.as_ref().is_some_and(|s| s.error));
         }
         h.press(Key::F5);
-        assert!(matches!(h.app.dialog, Some(Dialog::Transfer { kind: TransferKind::Copy, .. })));
+        assert!(matches!(
+            h.app.dialog,
+            Some(Dialog::Transfer {
+                kind: TransferKind::Copy,
+                ..
+            })
+        ));
         h.press(Key::Enter);
         h.wait_op();
-        assert_eq!(fs::read(h.right().join("docs").join("readme.txt")).unwrap(), b"inside");
+        assert_eq!(
+            fs::read(h.right().join("docs").join("readme.txt")).unwrap(),
+            b"inside"
+        );
         assert!(h.app.panes[1].entries.iter().any(|e| e.name == "docs"));
         // F3 views a file inside without extracting it.
         h.press(Key::Enter);
@@ -3182,14 +3473,23 @@ mod tests {
         h.app.panes[0].select_name("a.txt");
         h.press_mod(Key::F5, Modifiers::ALT);
         let target = match &h.app.dialog {
-            Some(Dialog::Transfer { kind: TransferKind::Pack, target, .. }) => target.clone(),
+            Some(Dialog::Transfer {
+                kind: TransferKind::Pack,
+                target,
+                ..
+            }) => target.clone(),
             _ => panic!("no pack dialog"),
         };
         assert_eq!(target, h.right().join("a.zip").display().to_string());
         h.press(Key::Enter);
         h.wait_op();
         let index = crate::archive::Index::read(&h.right().join("a.zip")).unwrap();
-        let names: Vec<String> = index.list("", false).unwrap().iter().map(|e| e.name.clone()).collect();
+        let names: Vec<String> = index
+            .list("", false)
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
         assert!(names.contains(&"a.txt".to_string()));
         assert!(h.app.panes[1].entries.iter().any(|e| e.name == "a.zip"));
     }

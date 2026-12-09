@@ -4,6 +4,7 @@
 //! Command resolution is done by pure functions that take the environment as
 //! parameters, so it can be tested without touching the real environment.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -11,8 +12,29 @@ use crate::config::Config;
 
 /// Editors that need a terminal to run in.
 const TERMINAL_EDITORS: &[&str] = &[
-    "vi", "vim", "nvim", "neovim", "nano", "pico", "micro", "hx", "helix", "kak", "joe", "jed",
-    "ne", "mcedit", "ed", "mg", "emacs-nox", "amp", "kibi", "tilde", "dte", "zile", "jove",
+    "vi",
+    "vim",
+    "nvim",
+    "neovim",
+    "nano",
+    "pico",
+    "micro",
+    "hx",
+    "helix",
+    "kak",
+    "joe",
+    "jed",
+    "ne",
+    "mcedit",
+    "ed",
+    "mg",
+    "emacs-nox",
+    "amp",
+    "kibi",
+    "tilde",
+    "dte",
+    "zile",
+    "jove",
 ];
 
 /// Terminals tried in order when neither `config.terminal` nor `$TERMINAL` is set.
@@ -83,15 +105,22 @@ fn program_name(prog: &str) -> String {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| prog.to_string());
     let lower = base.to_lowercase();
-    lower.strip_suffix(".exe").map(str::to_string).unwrap_or(lower)
+    lower
+        .strip_suffix(".exe")
+        .map(str::to_string)
+        .unwrap_or(lower)
 }
 
 /// Whether `argv` is an editor that needs a terminal.
 pub fn is_terminal_editor(argv: &[String]) -> bool {
-    let Some(prog) = argv.first() else { return false };
+    let Some(prog) = argv.first() else {
+        return false;
+    };
     let name = program_name(prog);
     if name == "emacs" {
-        return argv.iter().any(|a| a == "-nw" || a == "--no-window-system" || a == "-t");
+        return argv
+            .iter()
+            .any(|a| a == "-nw" || a == "--no-window-system" || a == "-t");
     }
     TERMINAL_EDITORS.contains(&name.as_str())
 }
@@ -100,8 +129,19 @@ pub fn is_terminal_editor(argv: &[String]) -> bool {
 /// `None` means the terminal is not known; `-e` is assumed.
 fn terminal_exec_args(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "alacritty" | "foot" | "konsole" | "xterm" | "urxvt" | "rxvt" | "st" | "ghostty"
-        | "x-terminal-emulator" | "terminator" | "tilix" | "lxterminal" | "sakura" => &["-e"],
+        "alacritty"
+        | "foot"
+        | "konsole"
+        | "xterm"
+        | "urxvt"
+        | "rxvt"
+        | "st"
+        | "ghostty"
+        | "x-terminal-emulator"
+        | "terminator"
+        | "tilix"
+        | "lxterminal"
+        | "sakura" => &["-e"],
         // kitty takes the program as plain trailing arguments.
         "kitty" => &[],
         "wezterm" => &["start", "--"],
@@ -281,7 +321,9 @@ pub fn spawn_detached(argv: &[String], cwd: Option<&Path>) -> Result<(), String>
     if let Some(dir) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("cannot start {prog}: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot start {prog}: {e}"))?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -324,11 +366,86 @@ pub fn open_with_system(path: &Path) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("cannot start explorer.exe: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot start explorer.exe: {e}"))?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// The command from `config.open_with` for `path`'s extension, with the path
+/// put in place of `%f`, or appended when there is no `%f`. Extensions match
+/// without regard to case, and a longer one wins, so `tar.gz` beats `gz`.
+pub fn open_with_argv(rules: &BTreeMap<String, String>, path: &Path) -> Option<Vec<String>> {
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    let mut best: Option<(usize, &str)> = None;
+    for (keys, cmd) in rules {
+        for ext in keys.split(',') {
+            let ext = ext.trim().trim_start_matches('.').to_lowercase();
+            if ext.is_empty() || !name.ends_with(&format!(".{ext}")) {
+                continue;
+            }
+            if best.is_none_or(|(len, _)| ext.len() > len) {
+                best = Some((ext.len(), cmd));
+            }
+        }
+    }
+    let mut argv = split_command(best?.1);
+    if argv.is_empty() {
+        return None;
+    }
+    let p = path.to_string_lossy();
+    if argv.iter().any(|a| a.contains("%f")) {
+        for a in &mut argv {
+            *a = a.replace("%f", &p);
+        }
+    } else {
+        argv.push(p.into_owned());
+    }
+    Some(argv)
+}
+
+/// True for a file with an execute bit that starts with an ELF header or a
+/// `#!` line. Text files that only carry the bit, as on FAT or NTFS mounts,
+/// do not count.
+#[cfg(unix)]
+pub fn is_runnable(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    let mut head = [0u8; 4];
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    match f.read(&mut head) {
+        Ok(n) => head[..n].starts_with(b"\x7fELF") || head[..n].starts_with(b"#!"),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+pub fn is_runnable(_path: &Path) -> bool {
+    false
+}
+
+/// Opens a file on Enter: an `open_with` rule first, then runs the file if
+/// it is a program, else the desktop's default application.
+pub fn open_file(config: &Config, path: &Path) -> Result<(), String> {
+    let dir = path.parent();
+    if let Some(argv) = open_with_argv(&config.open_with, path) {
+        return spawn_detached(&argv, dir);
+    }
+    if is_runnable(path) {
+        return spawn_detached(&[path.to_string_lossy().into_owned()], dir);
+    }
+    open_with_system(path)
 }
 
 /// Opens `path` in the configured editor (F4).
@@ -363,7 +480,10 @@ mod tests {
             split_command(r#""C:\Program Files\Ed\ed.exe" -n"#),
             s(&[r"C:\Program Files\Ed\ed.exe", "-n"])
         );
-        assert_eq!(split_command("a 'b c' \"d\\\"e\""), s(&["a", "b c", "d\"e"]));
+        assert_eq!(
+            split_command("a 'b c' \"d\\\"e\""),
+            s(&["a", "b c", "d\"e"])
+        );
         assert_eq!(split_command("x ''"), s(&["x", ""]));
         assert!(split_command("   ").is_empty());
     }
@@ -382,7 +502,10 @@ mod tests {
     #[test]
     fn wraps_in_terminal() {
         let cmd = s(&["vim", "/f"]);
-        assert_eq!(wrap_in_terminal("alacritty", &cmd), s(&["alacritty", "-e", "vim", "/f"]));
+        assert_eq!(
+            wrap_in_terminal("alacritty", &cmd),
+            s(&["alacritty", "-e", "vim", "/f"])
+        );
         assert_eq!(
             wrap_in_terminal("wezterm", &cmd),
             s(&["wezterm", "start", "--", "vim", "/f"])
@@ -391,7 +514,10 @@ mod tests {
             wrap_in_terminal("gnome-terminal", &cmd),
             s(&["gnome-terminal", "--", "vim", "/f"])
         );
-        assert_eq!(wrap_in_terminal("myterm", &cmd), s(&["myterm", "-e", "vim", "/f"]));
+        assert_eq!(
+            wrap_in_terminal("myterm", &cmd),
+            s(&["myterm", "-e", "vim", "/f"])
+        );
         assert_eq!(
             wrap_in_terminal("foo --run", &cmd),
             s(&["foo", "--run", "vim", "/f"])
@@ -417,7 +543,10 @@ mod tests {
             EditPlan::Run(s(&["code", "-w", "/x/file.txt"]))
         );
         // $EDITOR is a terminal editor -> wrapped in $TERMINAL.
-        let env2 = EditorEnv { visual: None, ..env.clone() };
+        let env2 = EditorEnv {
+            visual: None,
+            ..env.clone()
+        };
         assert_eq!(
             plan_edit(&cfg, &env2, p, &no_term).unwrap(),
             EditPlan::Run(s(&["kitty", "nano", "/x/file.txt"]))
@@ -480,5 +609,58 @@ mod tests {
         // Never routed through a shell that parses `&` or `%`.
         assert_ne!(argv[0], "cmd");
         assert_eq!(argv.len(), 2);
+    }
+
+    fn rules(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn open_with_matches_extension_case_insensitively() {
+        let r = rules(&[("pdf", "evince")]);
+        assert_eq!(
+            open_with_argv(&r, Path::new("/d/Book.PDF")),
+            Some(s(&["evince", "/d/Book.PDF"]))
+        );
+        assert_eq!(open_with_argv(&r, Path::new("/d/pdf")), None);
+        assert_eq!(open_with_argv(&r, Path::new("/d/a.txt")), None);
+    }
+
+    #[test]
+    fn open_with_key_lists_several_extensions() {
+        let r = rules(&[("jpg, .png", "imv")]);
+        assert_eq!(
+            open_with_argv(&r, Path::new("/a.png")),
+            Some(s(&["imv", "/a.png"]))
+        );
+    }
+
+    #[test]
+    fn open_with_prefers_longer_extension_and_substitutes_placeholder() {
+        let r = rules(&[("gz", "zcat"), ("tar.gz", "ark --batch %f")]);
+        assert_eq!(
+            open_with_argv(&r, Path::new("/x.tar.gz")),
+            Some(s(&["ark", "--batch", "/x.tar.gz"]))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runnable_needs_exec_bit_and_program_header() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &[u8], mode: u32| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        assert!(is_runnable(&write("elf", b"\x7fELF\x02\x01", 0o755)));
+        assert!(is_runnable(&write("sh", b"#!/bin/sh\n", 0o755)));
+        assert!(!is_runnable(&write("noexec", b"\x7fELF\x02\x01", 0o644)));
+        assert!(!is_runnable(&write("text", b"hello", 0o755)));
     }
 }

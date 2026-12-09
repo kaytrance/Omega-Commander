@@ -196,8 +196,17 @@ impl Pane {
 
     /// Shows folder `inner` of archive `file`, from the kept index when the
     /// file did not change, else after reading the index in the background.
-    fn load_archive(&mut self, file: PathBuf, inner: String, select: Option<&str>) -> Result<(), String> {
-        if let Some(index) = self.archive.clone().filter(|i| i.archive == file && i.is_current()) {
+    fn load_archive(
+        &mut self,
+        file: PathBuf,
+        inner: String,
+        select: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(index) = self
+            .archive
+            .clone()
+            .filter(|i| i.archive == file && i.is_current())
+        {
             self.archive_pending = None;
             return self.show_archive_dir(index, &inner, select);
         }
@@ -234,7 +243,12 @@ impl Pane {
                 entries::sort_entries(&mut list, self.sort, self.sort_desc);
                 list
             })
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such folder in the archive"));
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no such folder in the archive",
+                )
+            });
         let shown = self.apply_listing(&dir, select, listing, None);
         if shown.is_ok() {
             self.archive = Some(index);
@@ -245,7 +259,9 @@ impl Pane {
     /// Picks up an archive index read in the background. Returns whether a
     /// read is still running.
     pub fn poll_archive(&mut self) -> bool {
-        let Some(p) = &self.archive_pending else { return false };
+        let Some(p) = &self.archive_pending else {
+            return false;
+        };
         let result = match p.rx.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) => return true,
@@ -414,7 +430,10 @@ impl Pane {
             return false;
         }
         // Archives are read once; Ctrl+R re-reads one that changed.
-        if self.last_poll.elapsed() < POLL_INTERVAL || self.archive.is_some() || self.archive_pending.is_some() {
+        if self.last_poll.elapsed() < POLL_INTERVAL
+            || self.archive.is_some()
+            || self.archive_pending.is_some()
+        {
             return false;
         }
         self.last_poll = Instant::now();
@@ -454,7 +473,11 @@ impl Pane {
 
     /// Moves the cursor onto the entry called `name`; returns whether found.
     pub fn select_name(&mut self, name: &str) -> bool {
-        if let Some(i) = self.entries.iter().position(|e| !e.is_parent && e.name == name) {
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| !e.is_parent && e.name == name)
+        {
             self.cursor = i;
             self.scroll_to_cursor = true;
             true
@@ -518,10 +541,13 @@ impl Pane {
             return EnterResult::Nothing;
         };
         if e.is_parent {
-            return if self.go_up() { EnterResult::Navigated } else { EnterResult::Nothing };
+            return if self.go_up() {
+                EnterResult::Navigated
+            } else {
+                EnterResult::Nothing
+            };
         }
-        let is_archive = self.archive.is_none() && archive::format_of(&e.path).is_some() && e.path.is_file();
-        if e.is_dir || is_archive {
+        if self.opens_as_folder(&e) {
             return match self.navigate(&e.path, None) {
                 Ok(()) => EnterResult::Navigated,
                 Err(_) => EnterResult::Nothing,
@@ -530,12 +556,30 @@ impl Pane {
         EnterResult::OpenFile(e.path)
     }
 
+    /// The folder (or archive) under the cursor, or the pane's own folder when
+    /// the cursor is on "..", a file, or nothing.
+    pub fn folder_at_cursor(&self) -> PathBuf {
+        match self.cursor_entry() {
+            Some(e) if !e.is_parent && self.opens_as_folder(e) => e.path.clone(),
+            _ => self.path.clone(),
+        }
+    }
+
+    /// Whether Enter on `e` lists it: a folder, or an archive outside one.
+    fn opens_as_folder(&self, e: &Entry) -> bool {
+        e.is_dir
+            || (self.archive.is_none() && archive::format_of(&e.path).is_some() && e.path.is_file())
+    }
+
     /// Goes to the parent directory with the cursor on the directory we left.
     pub fn go_up(&mut self) -> bool {
         let Some(parent) = self.path.parent().map(Path::to_path_buf) else {
             return false;
         };
-        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
         self.navigate(&parent, name.as_deref()).is_ok()
     }
 
@@ -626,7 +670,11 @@ impl Pane {
     /// any of the `;`-separated masks, such as `*.jpg;*.png`. With
     /// `files_only`, folders are left alone. Returns how many matched.
     pub fn mark_matching(&mut self, masks: &str, files_only: bool, mark: bool) -> usize {
-        let masks: Vec<&str> = masks.split(';').map(str::trim).filter(|m| !m.is_empty()).collect();
+        let masks: Vec<&str> = masks
+            .split(';')
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .collect();
         let mut n = 0;
         for e in &self.entries {
             if e.is_parent || files_only && e.is_dir {
@@ -725,7 +773,10 @@ impl Pane {
 
     /// (marked count, marked file bytes) of the visible rows.
     pub fn marked_stats(&self) -> (usize, u64) {
-        let marked = self.entries.iter().filter(|e| self.marked.contains(&e.path));
+        let marked = self
+            .entries
+            .iter()
+            .filter(|e| self.marked.contains(&e.path));
         marked.fold((0, 0), |(n, bytes), e| {
             let size = if e.is_dir {
                 self.dir_sizes.get(&e.path).copied().unwrap_or(0)
@@ -747,7 +798,10 @@ impl Pane {
         if self.filter == filter {
             return;
         }
-        let current = self.cursor_entry().filter(|e| !e.is_parent).map(|e| e.path.clone());
+        let current = self
+            .cursor_entry()
+            .filter(|e| !e.is_parent)
+            .map(|e| e.path.clone());
         self.filter = filter;
         self.entries = self.visible_entries();
         let pos = current.and_then(|p| self.entries.iter().position(|e| e.path == p));
@@ -778,7 +832,10 @@ impl Pane {
             entries::format_size(bytes)
         );
         if n > 0 {
-            s.push_str(&format!(", {n} selected ({})", entries::format_size(mbytes)));
+            s.push_str(&format!(
+                ", {n} selected ({})",
+                entries::format_size(mbytes)
+            ));
         }
         if self.archive_pending.is_some() {
             s = format!("Reading archive… | {s}");
@@ -791,7 +848,6 @@ impl Pane {
             None => s,
         }
     }
-
 
     // -----------------------------------------------------------------------
     // UI
@@ -919,9 +975,21 @@ impl Pane {
                 .size()
                 .x
         };
-        let size = if self.columns.size { measure("1023.9 MiB") + 16.0 } else { 0.0 };
-        let modified = if self.columns.modified { measure("8888-88-88 88:88") + 16.0 } else { 0.0 };
-        let ftype = if self.columns.file_type { measure("<LINK>") + 16.0 } else { 0.0 };
+        let size = if self.columns.size {
+            measure("1023.9 MiB") + 16.0
+        } else {
+            0.0
+        };
+        let modified = if self.columns.modified {
+            measure("8888-88-88 88:88") + 16.0
+        } else {
+            0.0
+        };
+        let ftype = if self.columns.file_type {
+            measure("<LINK>") + 16.0
+        } else {
+            0.0
+        };
         let name = (total - size - modified - ftype).max(60.0);
         [name, size, modified, ftype]
     }
@@ -936,9 +1004,24 @@ impl Pane {
         let arrow = if self.sort_desc { " ▼" } else { " ▲" };
         let cols: [(&str, SortMode, bool, Align2); 4] = [
             ("Name", SortMode::Type, true, Align2::LEFT_CENTER),
-            ("Size", SortMode::Size, self.columns.size, Align2::RIGHT_CENTER),
-            ("Modified", SortMode::Modified, self.columns.modified, Align2::LEFT_CENTER),
-            ("Type", SortMode::Extension, self.columns.file_type, Align2::LEFT_CENTER),
+            (
+                "Size",
+                SortMode::Size,
+                self.columns.size,
+                Align2::RIGHT_CENTER,
+            ),
+            (
+                "Modified",
+                SortMode::Modified,
+                self.columns.modified,
+                Align2::LEFT_CENTER,
+            ),
+            (
+                "Type",
+                SortMode::Extension,
+                self.columns.file_type,
+                Align2::LEFT_CENTER,
+            ),
         ];
         let mut x = rect.left();
         let mut clicked_sort = None;
@@ -954,8 +1037,16 @@ impl Pane {
                 SortMode::Type => matches!(self.sort, SortMode::Type | SortMode::Name),
                 m => self.sort == m,
             };
-            let text = if sorted_here { format!("{label}{arrow}") } else { label.to_string() };
-            let color = if resp.hovered() { colors.cursor_bg } else { colors.header };
+            let text = if sorted_here {
+                format!("{label}{arrow}")
+            } else {
+                label.to_string()
+            };
+            let color = if resp.hovered() {
+                colors.cursor_bg
+            } else {
+                colors.header
+            };
             let pos = match align {
                 Align2::RIGHT_CENTER => pos2(cell.right() - 8.0, cell.center().y),
                 _ => pos2(cell.left() + 8.0, cell.center().y),
@@ -1137,9 +1228,18 @@ impl Pane {
                             icon_color,
                         );
                         let name_x = x + 6.0 + icon_w + 2.0;
-                        let galley =
-                            elided(ui, &e.name, font.clone(), fg, name_rect.right() - name_x - 6.0);
-                        p.galley(pos2(name_x, rect.center().y - galley.size().y / 2.0), galley, fg);
+                        let galley = elided(
+                            ui,
+                            &e.name,
+                            font.clone(),
+                            fg,
+                            name_rect.right() - name_x - 6.0,
+                        );
+                        p.galley(
+                            pos2(name_x, rect.center().y - galley.size().y / 2.0),
+                            galley,
+                            fg,
+                        );
                         x += widths[0];
                         if self.columns.size {
                             let text = if e.is_parent {
@@ -1170,16 +1270,22 @@ impl Pane {
                             x += widths[2];
                         }
                         if self.columns.file_type {
-                            let text = if e.is_parent { String::new() } else { e.type_label() };
+                            let text = if e.is_parent {
+                                String::new()
+                            } else {
+                                e.type_label()
+                            };
                             let cell =
                                 Rect::from_min_size(pos2(x, rect.top()), vec2(widths[3], row_h));
-                            painter.with_clip_rect(cell.intersect(painter.clip_rect())).text(
-                                pos2(x + 8.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                text,
-                                font.clone(),
-                                fg,
-                            );
+                            painter
+                                .with_clip_rect(cell.intersect(painter.clip_rect()))
+                                .text(
+                                    pos2(x + 8.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    text,
+                                    font.clone(),
+                                    fg,
+                                );
                         }
                         if resp.double_clicked() {
                             click = Some((i, true, egui::Modifiers::NONE));
@@ -1308,7 +1414,13 @@ mod tests {
     }
 
     fn pane(p: &Path) -> Pane {
-        Pane::new(p.to_path_buf(), Columns::default(), SortMode::Type, false, false)
+        Pane::new(
+            p.to_path_buf(),
+            Columns::default(),
+            SortMode::Type,
+            false,
+            false,
+        )
     }
 
     fn names(p: &Pane) -> Vec<&str> {
@@ -1321,7 +1433,14 @@ mod tests {
         let p = pane(t.path());
         assert_eq!(
             names(&p),
-            ["..", "dir_a", "dir_b", "file1.txt", "file2.rs", "file10.txt"]
+            [
+                "..",
+                "dir_a",
+                "dir_b",
+                "file1.txt",
+                "file2.rs",
+                "file10.txt"
+            ]
         );
         assert_eq!(p.cursor, 0);
         assert_eq!(p.counts(), (3, 2, 14));
@@ -1548,7 +1667,10 @@ mod tests {
         assert_eq!(p.path, z.join("inner"));
         // Files inside are reported for the app to open.
         p.select_name("x.txt");
-        assert_eq!(p.enter(), EnterResult::OpenFile(z.join("inner").join("x.txt")));
+        assert_eq!(
+            p.enter(),
+            EnterResult::OpenFile(z.join("inner").join("x.txt"))
+        );
         // Space on a folder sizes it from the index.
         assert!(p.go_up());
         assert_eq!(p.cursor_entry().unwrap().name, "inner");

@@ -70,7 +70,9 @@ pub fn read_head(path: &Path, limit: usize) -> io::Result<(Vec<u8>, u64)> {
         return Err(io::Error::other("is a directory"));
     }
     if !pre.is_file() {
-        return Err(io::Error::other("not a regular file (pipe, socket or device)"));
+        return Err(io::Error::other(
+            "not a regular file (pipe, socket or device)",
+        ));
     }
     let file = File::open(path)?;
     let meta = file.metadata()?;
@@ -203,7 +205,11 @@ fn max_line_chars(text: &str, line_starts: &[usize]) -> usize {
         .map(|i| {
             let s = row_text(text, line_starts, i);
             // Byte length bounds char count; count chars only when it matters.
-            if s.len() <= AUTO_WRAP_CHARS { s.len().min(s.chars().count()) } else { s.chars().count() }
+            if s.len() <= AUTO_WRAP_CHARS {
+                s.len().min(s.chars().count())
+            } else {
+                s.chars().count()
+            }
         })
         .max()
         .unwrap_or(0)
@@ -237,7 +243,13 @@ pub fn hex_line_parts(data: &[u8], offset: usize) -> (String, String, String) {
     }
     let ascii = chunk
         .iter()
-        .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            }
+        })
         .collect();
     (off, hex, ascii)
 }
@@ -276,7 +288,15 @@ pub fn load(path: &Path, limit: usize) -> Result<Loaded, String> {
     } else {
         prepare_text(&data)
     };
-    Ok(Loaded { data, file_size, truncated, binary, text, line_starts, max_line_chars: max_chars })
+    Ok(Loaded {
+        data,
+        file_size,
+        truncated,
+        binary,
+        text,
+        line_starts,
+        max_line_chars: max_chars,
+    })
 }
 
 fn prepare_text(data: &[u8]) -> (String, Vec<usize>, usize) {
@@ -358,7 +378,11 @@ impl Viewer {
 
     fn set_state(&mut self, state: State) {
         if let State::Ready(l) = &state {
-            self.mode = if l.binary { ViewMode::Hex } else { ViewMode::Text };
+            self.mode = if l.binary {
+                ViewMode::Hex
+            } else {
+                ViewMode::Text
+            };
             self.text_ready = !l.binary;
             self.wrap = l.max_line_chars > AUTO_WRAP_CHARS;
         }
@@ -506,7 +530,9 @@ impl Viewer {
             if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
                 delta = Some(-row_h);
             }
-            if i.consume_key(Modifiers::NONE, Key::PageDown) || i.consume_key(Modifiers::NONE, Key::Space) {
+            if i.consume_key(Modifiers::NONE, Key::PageDown)
+                || i.consume_key(Modifiers::NONE, Key::Space)
+            {
                 delta = Some(page);
             }
             if i.consume_key(Modifiers::NONE, Key::PageUp) {
@@ -563,17 +589,24 @@ impl Viewer {
                     let ready = self.loaded().is_some();
                     let text_mode = self.mode == ViewMode::Text;
                     if ui
-                        .add_enabled(ready && text_mode, egui::Button::selectable(self.wrap, "Wrap"))
+                        .add_enabled(
+                            ready && text_mode,
+                            egui::Button::selectable(self.wrap, "Wrap"),
+                        )
                         .clicked()
                     {
                         self.toggle_wrap();
                     }
-                    if ui.add_enabled(ready, egui::Button::selectable(!text_mode, "Hex")).clicked()
+                    if ui
+                        .add_enabled(ready, egui::Button::selectable(!text_mode, "Hex"))
+                        .clicked()
                         && text_mode
                     {
                         self.toggle_mode();
                     }
-                    if ui.add_enabled(ready, egui::Button::selectable(text_mode, "Text")).clicked()
+                    if ui
+                        .add_enabled(ready, egui::Button::selectable(text_mode, "Text"))
+                        .clicked()
                         && !text_mode
                     {
                         self.toggle_mode();
@@ -609,7 +642,11 @@ impl Viewer {
     }
 
     fn scroll_area(&mut self, wrap: bool) -> egui::ScrollArea {
-        let base = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+        let base = if wrap {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::both()
+        };
         let mut area = base
             .id_salt(("viewer_scroll", self.mode == ViewMode::Hex, wrap))
             .auto_shrink([false, false]);
@@ -639,7 +676,9 @@ impl Viewer {
         if self.wrap {
             let char_w = ui.ctx().fonts_mut(|f| f.glyph_width(font_id, '0')).max(1.0);
             let avail = ui.available_width() - ui.spacing().scroll.bar_width - 4.0;
-            let cols = ((avail / char_w) as usize).saturating_sub(gutter_chars).max(8);
+            let cols = ((avail / char_w) as usize)
+                .saturating_sub(gutter_chars)
+                .max(8);
             if cols != self.wrap_cols {
                 self.wrap_rows = wrap_row_starts(&l.text, &l.line_starts, cols);
                 self.wrap_cols = cols;
@@ -648,7 +687,11 @@ impl Viewer {
         let wrap = self.wrap;
         let area = self.scroll_area(wrap);
         let State::Ready(l) = &self.state else { return };
-        let rows: &[usize] = if wrap { &self.wrap_rows } else { &l.line_starts };
+        let rows: &[usize] = if wrap {
+            &self.wrap_rows
+        } else {
+            &l.line_starts
+        };
         let text = l.text.as_str();
         let line_starts = l.line_starts.as_slice();
 
@@ -700,7 +743,11 @@ impl Viewer {
 }
 
 fn fmt(font_id: &FontId, color: Color32) -> TextFormat {
-    TextFormat { font_id: font_id.clone(), color, ..Default::default() }
+    TextFormat {
+        font_id: font_id.clone(),
+        color,
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -859,7 +906,10 @@ mod tests {
         assert!(l.binary); // all zero bytes
         assert_eq!(v.mode(), ViewMode::Hex);
         let status = v.status_text();
-        assert!(status.contains("showing first 4.0 KiB of 3.0 GiB"), "{status}");
+        assert!(
+            status.contains("showing first 4.0 KiB of 3.0 GiB"),
+            "{status}"
+        );
     }
 
     #[test]

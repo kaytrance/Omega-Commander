@@ -160,7 +160,12 @@ pub fn parse_wal_json(s: &str) -> Option<Palette> {
     let background = special("background").unwrap_or(colors[0]);
     let foreground = special("foreground").unwrap_or(colors[15]);
     let cursor = special("cursor").unwrap_or(foreground);
-    Some(Palette { background, foreground, cursor, colors })
+    Some(Palette {
+        background,
+        foreground,
+        cursor,
+        colors,
+    })
 }
 
 /// Parses pywal's plain `colors` file: one hex color per line, at least 16.
@@ -259,7 +264,11 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
 pub fn luminance(c: Color32) -> f32 {
     let lin = |v: u8| {
         let s = v as f32 / 255.0;
-        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
     };
     0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
 }
@@ -282,8 +291,19 @@ pub fn ensure_contrast(fg: Color32, bg: Color32, min: f32) -> Color32 {
     if contrast(fg, bg) >= min {
         return fg;
     }
-    let primary = if is_dark(bg) { Color32::WHITE } else { Color32::BLACK };
-    for target in [primary, if primary == Color32::WHITE { Color32::BLACK } else { Color32::WHITE }] {
+    let primary = if is_dark(bg) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    for target in [
+        primary,
+        if primary == Color32::WHITE {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        },
+    ] {
         if contrast(target, bg) < min {
             continue;
         }
@@ -363,7 +383,12 @@ fn score_accent(c: Color32, bg: Color32) -> f32 {
 
 /// Picks the first candidate that is at least `min_dist` away from every color
 /// in `avoid`; falls back to `fallback`.
-fn distinct(candidates: &[Color32], avoid: &[Color32], min_dist: f32, fallback: Color32) -> Color32 {
+fn distinct(
+    candidates: &[Color32],
+    avoid: &[Color32],
+    min_dist: f32,
+    fallback: Color32,
+) -> Color32 {
     candidates
         .iter()
         .copied()
@@ -379,12 +404,20 @@ fn distinct(candidates: &[Color32], avoid: &[Color32], min_dist: f32, fallback: 
 /// `p` is `None`. Dark vs light follows the palette background, not `system_dark`.
 pub fn visuals(p: Option<&Palette>, system_dark: bool) -> egui::Visuals {
     let Some(p) = p else {
-        return if system_dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        return if system_dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
     };
 
     let bg = p.background;
     let dark = is_dark(bg);
-    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     // Fills step toward white on dark themes and toward black on light ones.
     let toward = if dark { Color32::WHITE } else { Color32::BLACK };
     let away = if dark { Color32::BLACK } else { Color32::WHITE };
@@ -585,7 +618,16 @@ mod tests {
 
     #[test]
     fn hex_rejects_garbage() {
-        for bad in ["", "#", "#12345", "#gggggg", "zzzzzz", "#1234567", "#ÿÿÿ", "rgb(1,2,3)"] {
+        for bad in [
+            "",
+            "#",
+            "#12345",
+            "#gggggg",
+            "zzzzzz",
+            "#1234567",
+            "#ÿÿÿ",
+            "rgb(1,2,3)",
+        ] {
             assert_eq!(parse_hex(bad), None, "{bad:?}");
         }
     }
@@ -634,7 +676,11 @@ mod tests {
     #[test]
     fn colors_file_bad_input() {
         assert!(parse_wal_colors("").is_none());
-        let short: String = WAL_COLORS.lines().take(15).map(|l| format!("{l}\n")).collect();
+        let short: String = WAL_COLORS
+            .lines()
+            .take(15)
+            .map(|l| format!("{l}\n"))
+            .collect();
         assert!(parse_wal_colors(&short).is_none());
         assert!(parse_wal_colors(&WAL_COLORS.replace("#906E8D", "oops")).is_none());
     }
@@ -654,11 +700,17 @@ mod tests {
         assert!(wal_mtime(Some(&json)).is_some());
 
         std::fs::write(&json, WAL_JSON).unwrap();
-        assert_eq!(load_wal(Some(&json)).unwrap().background, rgb(0x0d, 0x0d, 0x20));
+        assert_eq!(
+            load_wal(Some(&json)).unwrap().background,
+            rgb(0x0d, 0x0d, 0x20)
+        );
 
         // A broken json falls through to the plain file.
         std::fs::write(&json, "{ broken").unwrap();
-        assert_eq!(load_wal(Some(&json)).unwrap().background, rgb(0xf4, 0xf1, 0xea));
+        assert_eq!(
+            load_wal(Some(&json)).unwrap().background,
+            rgb(0xf4, 0xf1, 0xea)
+        );
     }
 
     #[test]
@@ -678,7 +730,10 @@ mod tests {
         assert!((contrast(rgb(1, 2, 3), rgb(1, 2, 3)) - 1.0).abs() < 1e-6);
         assert_eq!(blend(Color32::BLACK, Color32::WHITE, 0.0), Color32::BLACK);
         assert_eq!(blend(Color32::BLACK, Color32::WHITE, 1.0), Color32::WHITE);
-        assert_eq!(blend(Color32::BLACK, Color32::WHITE, 0.5), Color32::from_gray(128));
+        assert_eq!(
+            blend(Color32::BLACK, Color32::WHITE, 0.5),
+            Color32::from_gray(128)
+        );
     }
 
     #[test]
@@ -718,10 +773,19 @@ mod tests {
             ("active", &w.active),
             ("open", &w.open),
         ] {
-            assert!(contrast(wv.fg_stroke.color, wv.bg_fill) >= 4.5, "{name} bg_fill");
-            assert!(contrast(wv.fg_stroke.color, wv.weak_bg_fill) >= 4.5, "{name} weak");
+            assert!(
+                contrast(wv.fg_stroke.color, wv.bg_fill) >= 4.5,
+                "{name} bg_fill"
+            );
+            assert!(
+                contrast(wv.fg_stroke.color, wv.weak_bg_fill) >= 4.5,
+                "{name} weak"
+            );
         }
-        assert!(contrast(v.selection.stroke.color, v.selection.bg_fill) >= 4.5, "selection");
+        assert!(
+            contrast(v.selection.stroke.color, v.selection.bg_fill) >= 4.5,
+            "selection"
+        );
         assert!(contrast(v.hyperlink_color, bg) >= 4.5, "hyperlink");
         assert_ne!(v.selection.bg_fill, bg);
         assert_ne!(w.hovered.weak_bg_fill, w.inactive.weak_bg_fill);

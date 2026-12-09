@@ -132,17 +132,15 @@ where
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
-    let spawned = thread::Builder::new()
-        .name("omc-op".into())
-        .spawn({
-            let tx = tx.clone();
-            move || {
-                let emit = |m: OpMessage| {
-                    let _ = tx.send(m);
-                };
-                f(&worker_cancel, &emit);
-            }
-        });
+    let spawned = thread::Builder::new().name("omc-op".into()).spawn({
+        let tx = tx.clone();
+        move || {
+            let emit = |m: OpMessage| {
+                let _ = tx.send(m);
+            };
+            f(&worker_cancel, &emit);
+        }
+    });
     if let Err(e) = spawned {
         let _ = tx.send(OpMessage::Error {
             path: PathBuf::new(),
@@ -342,7 +340,11 @@ fn scan(paths: &[PathBuf], cancel: &AtomicBool) -> (u64, usize) {
     let mut bytes = 0;
     let mut items = 0;
     for p in paths {
-        for entry in walkdir::WalkDir::new(p).follow_links(false).into_iter().flatten() {
+        for entry in walkdir::WalkDir::new(p)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
             if items % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 return (bytes, items);
             }
@@ -561,7 +563,8 @@ fn plan_targets(sources: &[PathBuf], target: &Path) -> Result<Vec<(PathBuf, Path
 fn ensure_parent(dst: &Path) -> Result<(), String> {
     match dst.parent() {
         Some(parent) if !parent.as_os_str().is_empty() && !parent.exists() => {
-            fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))
         }
         _ => Ok(()),
     }
@@ -741,7 +744,13 @@ fn copy_file_item(ctx: &mut Ctx, src: &Path, smeta: &Metadata, dst: &Path) -> bo
 /// is removed on cancel and on error, and `dst` is untouched in both cases.
 fn copy_file_data(ctx: &mut Ctx, src: &Path, smeta: &Metadata, dst: &Path) -> io::Result<bool> {
     let mut input = File::open(src)?;
-    write_atomically(ctx, &mut input, dst, smeta.modified().ok(), Some(smeta.permissions()))
+    write_atomically(
+        ctx,
+        &mut input,
+        dst,
+        smeta.modified().ok(),
+        Some(smeta.permissions()),
+    )
 }
 
 /// Writes `input` to a temp file next to `dst` and renames it into place,
@@ -847,7 +856,10 @@ fn make_symlink(src: &Path, link_target: &Path, at: &Path) -> io::Result<()> {
 
 #[cfg(not(any(unix, windows)))]
 fn make_symlink(_src: &Path, _link_target: &Path, _at: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks not supported"))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "symlinks not supported",
+    ))
 }
 
 fn copy_dir(ctx: &mut Ctx, src: &Path, smeta: &Metadata, dst: &Path) -> bool {
@@ -860,7 +872,10 @@ fn copy_dir(ctx: &mut Ctx, src: &Path, smeta: &Metadata, dst: &Path) -> bool {
         Ok(_) => {
             ctx.error(
                 src,
-                format!("cannot overwrite non-directory {} with a directory", dst.display()),
+                format!(
+                    "cannot overwrite non-directory {} with a directory",
+                    dst.display()
+                ),
             );
             ctx.advance_subtree(src);
             return false;
@@ -893,7 +908,9 @@ fn copy_dir(ctx: &mut Ctx, src: &Path, smeta: &Metadata, dst: &Path) -> bool {
                     clean = false;
                     break;
                 }
-                let Some(name) = child.file_name() else { continue };
+                let Some(name) = child.file_name() else {
+                    continue;
+                };
                 let child_dst = dst.join(name);
                 match fs::symlink_metadata(&child) {
                     Ok(cm) => clean &= copy_item(ctx, &child, &cm, &child_dst),
@@ -1087,7 +1104,9 @@ fn move_merge_dir(ctx: &mut Ctx, src: &Path, dst: &Path) -> bool {
         if ctx.cancelled() {
             return false;
         }
-        let Some(name) = child.file_name() else { continue };
+        let Some(name) = child.file_name() else {
+            continue;
+        };
         let child_dst = dst.join(name);
         match fs::symlink_metadata(&child) {
             Ok(cm) => clean &= move_item(ctx, &child, &cm, &child_dst),
@@ -1101,7 +1120,10 @@ fn move_merge_dir(ctx: &mut Ctx, src: &Path, dst: &Path) -> bool {
         match fs::remove_dir(src) {
             Ok(()) => ctx.summary.ok += 1,
             Err(e) => {
-                ctx.error(src, format!("moved contents but cannot remove directory: {e}"));
+                ctx.error(
+                    src,
+                    format!("moved contents but cannot remove directory: {e}"),
+                );
                 clean = false;
             }
         }
@@ -1306,7 +1328,11 @@ pub fn make_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     if name.contains('\0') {
         return Err("directory name contains a NUL character".into());
     }
-    if cfg!(windows) && name.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+    if cfg!(windows)
+        && name
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
         return Err("directory name contains a character not allowed on Windows".into());
     }
     let rel = Path::new(name);
@@ -1369,7 +1395,11 @@ fn plan_extract(archive: &Path, members: &[String], target: &Path) -> Vec<(Strin
         .iter()
         .map(|m| {
             let name = m.rsplit('/').next().unwrap_or(m);
-            let dst = if into_dir { target.join(name) } else { target.clone() };
+            let dst = if into_dir {
+                target.join(name)
+            } else {
+                target.clone()
+            };
             (m.clone(), dst)
         })
         .collect()
@@ -1405,7 +1435,11 @@ pub fn run_extract(
     let dest_for = |path: &str| -> Option<(PathBuf, PathBuf)> {
         let (m, dst) = plan.iter().find(|(m, _)| archive::is_under(path, m))?;
         let rest = path[m.len()..].trim_start_matches('/');
-        let full = if rest.is_empty() { dst.clone() } else { dst.join(rest) };
+        let full = if rest.is_empty() {
+            dst.clone()
+        } else {
+            dst.join(rest)
+        };
         Some((full, dst.clone()))
     };
     let mut links = Vec::new();
@@ -1416,7 +1450,9 @@ pub fn run_extract(
             if ctx.cancelled() {
                 return Ok(false);
             }
-            let Some((dst, root)) = dest_for(&m.path) else { return Ok(true) };
+            let Some((dst, root)) = dest_for(&m.path) else {
+                return Ok(true);
+            };
             let src = archive::virtual_path(&index.archive, &m.path);
             ctx.set_current(&src);
             if let Err(msg) = no_symlink_between(&root, &dst) {
@@ -1458,7 +1494,9 @@ pub fn run_extract(
 /// Refuses a destination whose folders below `root` include a symlink, so
 /// an extraction cannot be redirected somewhere else.
 fn no_symlink_between(root: &Path, dst: &Path) -> Result<(), String> {
-    let Ok(rest) = dst.strip_prefix(root) else { return Ok(()) };
+    let Ok(rest) = dst.strip_prefix(root) else {
+        return Ok(());
+    };
     let mut p = root.to_path_buf();
     let mut parts: Vec<_> = rest.components().collect();
     parts.pop(); // dst itself may be replaced; only its folders matter
@@ -1469,7 +1507,10 @@ fn no_symlink_between(root: &Path, dst: &Path) -> Result<(), String> {
             break;
         }
         if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(format!("{} is a symlink; not extracting through it", p.display()));
+            return Err(format!(
+                "{} is a symlink; not extracting through it",
+                p.display()
+            ));
         }
     }
     Ok(())
@@ -1482,7 +1523,10 @@ fn prepare_extract_dst(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<bool, St
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", dst.display())),
         Ok(d) if d.is_dir() => {
-            return Err(format!("cannot overwrite folder {} with a file", dst.display()));
+            return Err(format!(
+                "cannot overwrite folder {} with a file",
+                dst.display()
+            ));
         }
         Ok(_) => match ctx.resolve_conflict(src, dst) {
             Resolution::Overwrite => {}
@@ -1638,7 +1682,10 @@ pub fn run_pack(
             }
         }
         archive::Format::TarGz => {
-            let gz = flate2::write::GzEncoder::new(io::BufWriter::new(file), flate2::Compression::default());
+            let gz = flate2::write::GzEncoder::new(
+                io::BufWriter::new(file),
+                flate2::Compression::default(),
+            );
             let mut b = tar::Builder::new(gz);
             match pack_tar(&mut ctx, sources, &mut b, &skip) {
                 Ok(true) => b
@@ -1650,7 +1697,10 @@ pub fn run_pack(
             }
         }
         archive::Format::TarBz2 => {
-            let bz = bzip2::write::BzEncoder::new(io::BufWriter::new(file), bzip2::Compression::default());
+            let bz = bzip2::write::BzEncoder::new(
+                io::BufWriter::new(file),
+                bzip2::Compression::default(),
+            );
             let mut b = tar::Builder::new(bz);
             match pack_tar(&mut ctx, sources, &mut b, &skip) {
                 Ok(true) => b
@@ -1700,14 +1750,20 @@ fn walk_sources(
 ) -> io::Result<bool> {
     for src in sources {
         let base = src.parent().unwrap_or(Path::new(""));
-        for entry in walkdir::WalkDir::new(src).follow_links(false).sort_by_file_name() {
+        for entry in walkdir::WalkDir::new(src)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
             if ctx.cancelled() {
                 return Ok(false);
             }
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
-                    let p = e.path().map(Path::to_path_buf).unwrap_or_else(|| src.clone());
+                    let p = e
+                        .path()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| src.clone());
                     ctx.item_failed(&p, e.to_string());
                     continue;
                 }
@@ -1759,7 +1815,8 @@ fn pack_zip(ctx: &mut Ctx, sources: &[PathBuf], file: File, skip: &[PathBuf]) ->
     use zip::write::SimpleFileOptions;
     let mut zip = zip::ZipWriter::new(io::BufWriter::new(file));
     let done = walk_sources(ctx, sources, skip, &mut |ctx, path, name, meta| {
-        let mut opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         if let Some(t) = meta.modified().ok().and_then(archive::to_zip_time) {
             opts = opts.last_modified_time(t);
         }
@@ -1770,7 +1827,8 @@ fn pack_zip(ctx: &mut Ctx, sources: &[PathBuf], file: File, skip: &[PathBuf]) ->
         }
         let ft = meta.file_type();
         if ft.is_dir() {
-            zip.add_directory(format!("{name}/"), opts).map_err(io::Error::other)?;
+            zip.add_directory(format!("{name}/"), opts)
+                .map_err(io::Error::other)?;
         } else if ft.is_symlink() {
             let target = match fs::read_link(path) {
                 Ok(t) => t,
@@ -1779,7 +1837,8 @@ fn pack_zip(ctx: &mut Ctx, sources: &[PathBuf], file: File, skip: &[PathBuf]) ->
                     return Ok(());
                 }
             };
-            zip.add_symlink(name, target.to_string_lossy(), opts).map_err(io::Error::other)?;
+            zip.add_symlink(name, target.to_string_lossy(), opts)
+                .map_err(io::Error::other)?;
         } else if ft.is_file() {
             let mut input = match File::open(path) {
                 Ok(f) => f,
@@ -1859,7 +1918,10 @@ fn pack_tar<W: Write>(
             };
             // The header has the size from the stat; a file that grew since
             // must not write more than that, or the archive breaks.
-            let reader = CountingReader { inner, ctx: &mut *ctx };
+            let reader = CountingReader {
+                inner,
+                ctx: &mut *ctx,
+            };
             builder.append_data(&mut h, name, reader.take(meta.len()))?;
         } else {
             ctx.item_failed(path, "unsupported file type (device, fifo or socket)");
@@ -1909,7 +1971,9 @@ pub fn spawn_find(q: FindQuery) -> (Receiver<FindMessage>, Arc<AtomicBool>) {
         }
     });
     if let Err(e) = spawned {
-        let _ = tx.send(FindMessage::Error(format!("cannot start worker thread: {e}")));
+        let _ = tx.send(FindMessage::Error(format!(
+            "cannot start worker thread: {e}"
+        )));
         let _ = tx.send(FindMessage::Done {
             scanned: 0,
             cancelled: false,
@@ -1960,12 +2024,16 @@ fn file_contains(path: &Path, len: u64, needle_lower: &str) -> bool {
     if len > FIND_CONTENT_MAX_BYTES {
         return false;
     }
-    let Ok(data) = fs::read(path) else { return false };
+    let Ok(data) = fs::read(path) else {
+        return false;
+    };
     let head = &data[..data.len().min(8192)];
     if head.contains(&0) {
         return false;
     }
-    String::from_utf8_lossy(&data).to_lowercase().contains(needle_lower)
+    String::from_utf8_lossy(&data)
+        .to_lowercase()
+        .contains(needle_lower)
 }
 
 /// Synchronous find. Always ends with `FindMessage::Done`.
@@ -1986,7 +2054,9 @@ pub fn run_find(q: &FindQuery, cancel: &AtomicBool, emit: &mut dyn FnMut(FindMes
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
-    let mut walker = walkdir::WalkDir::new(&q.root).follow_links(false).min_depth(1);
+    let mut walker = walkdir::WalkDir::new(&q.root)
+        .follow_links(false)
+        .min_depth(1);
     if let Some(d) = q.max_depth {
         walker = walker.max_depth(d);
     }
@@ -2060,11 +2130,19 @@ mod tests {
         (s, msgs.into_inner())
     }
 
-    fn copy(sources: &[PathBuf], target: &Path, policy: ConflictPolicy) -> (OpSummary, Vec<OpMessage>) {
+    fn copy(
+        sources: &[PathBuf],
+        target: &Path,
+        policy: ConflictPolicy,
+    ) -> (OpSummary, Vec<OpMessage>) {
         collect(|c, e| run_copy(sources, target, policy, c, e))
     }
 
-    fn mv(sources: &[PathBuf], target: &Path, policy: ConflictPolicy) -> (OpSummary, Vec<OpMessage>) {
+    fn mv(
+        sources: &[PathBuf],
+        target: &Path,
+        policy: ConflictPolicy,
+    ) -> (OpSummary, Vec<OpMessage>) {
         collect(|c, e| run_move(sources, target, policy, c, e))
     }
 
@@ -2094,12 +2172,25 @@ mod tests {
         let src = t.path().join("a.txt");
         write(&src, "hello");
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        File::options().write(true).open(&src).unwrap().set_modified(old).unwrap();
+        File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         let dst_dir = t.path().join("out");
         fs::create_dir(&dst_dir).unwrap();
 
         let (s, msgs) = copy(std::slice::from_ref(&src), &dst_dir, ConflictPolicy::Ask);
-        assert_eq!(s, OpSummary { ok: 1, failed: 0, skipped: 0, cancelled: false });
+        assert_eq!(
+            s,
+            OpSummary {
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+                cancelled: false
+            }
+        );
         assert_finished_last(&msgs);
         let dst = dst_dir.join("a.txt");
         assert_eq!(read(&dst), "hello");
@@ -2124,7 +2215,11 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let src = t.path().join("a.txt");
         write(&src, "x");
-        let (s, _) = copy(std::slice::from_ref(&src), Path::new("b.txt"), ConflictPolicy::Ask);
+        let (s, _) = copy(
+            std::slice::from_ref(&src),
+            Path::new("b.txt"),
+            ConflictPolicy::Ask,
+        );
         assert_eq!(s.ok, 1);
         assert_eq!(read(&t.path().join("b.txt")), "x");
     }
@@ -2154,7 +2249,10 @@ mod tests {
         {
             let lm = fs::symlink_metadata(d.join("link")).unwrap();
             assert!(lm.file_type().is_symlink());
-            assert_eq!(fs::read_link(d.join("link")).unwrap(), PathBuf::from("a.txt"));
+            assert_eq!(
+                fs::read_link(d.join("link")).unwrap(),
+                PathBuf::from("a.txt")
+            );
         }
         // Progress ends complete.
         let last_progress = msgs
@@ -2177,13 +2275,21 @@ mod tests {
         let inner = src.join("inner");
         fs::create_dir(&inner).unwrap();
 
-        let (s, msgs) = copy(std::slice::from_ref(&src), &inner, ConflictPolicy::Overwrite);
+        let (s, msgs) = copy(
+            std::slice::from_ref(&src),
+            &inner,
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1);
         assert!(errors(&msgs)[0].contains("inside itself"));
         assert!(!inner.join("tree").exists());
 
         // Also as a rename target below the source.
-        let (s, _) = copy(std::slice::from_ref(&src), &src.join("x/y"), ConflictPolicy::Overwrite);
+        let (s, _) = copy(
+            std::slice::from_ref(&src),
+            &src.join("x/y"),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1);
         assert!(!src.join("x/y").exists());
     }
@@ -2193,14 +2299,22 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let src = t.path().join("a.txt");
         write(&src, "keep");
-        let (s, msgs) = copy(std::slice::from_ref(&src), t.path(), ConflictPolicy::Overwrite);
+        let (s, msgs) = copy(
+            std::slice::from_ref(&src),
+            t.path(),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1);
         assert!(errors(&msgs)[0].contains("same"));
         assert_eq!(read(&src), "keep");
 
         let dir = t.path().join("d");
         fs::create_dir(&dir).unwrap();
-        let (s, _) = copy(std::slice::from_ref(&dir), t.path(), ConflictPolicy::Overwrite);
+        let (s, _) = copy(
+            std::slice::from_ref(&dir),
+            t.path(),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1);
     }
 
@@ -2213,7 +2327,11 @@ mod tests {
         let other = t.path().join("other");
         fs::create_dir(&other).unwrap();
         fs::hard_link(&src, other.join("a.txt")).unwrap();
-        let (s, _) = copy(std::slice::from_ref(&src), &other, ConflictPolicy::Overwrite);
+        let (s, _) = copy(
+            std::slice::from_ref(&src),
+            &other,
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1);
         assert_eq!(read(&src), "keep");
     }
@@ -2230,10 +2348,19 @@ mod tests {
         // file with a link pointing at itself. It is refused whatever the
         // conflict policy says.
         std::os::unix::fs::symlink(&real, srcdir.join("a.txt")).unwrap();
-        for policy in [ConflictPolicy::Skip, ConflictPolicy::Overwrite, ConflictPolicy::Ask] {
+        for policy in [
+            ConflictPolicy::Skip,
+            ConflictPolicy::Overwrite,
+            ConflictPolicy::Ask,
+        ] {
             let (s, _) = copy(&[srcdir.join("a.txt")], &t.path().join("dst"), policy);
             assert_eq!(s.failed, 1, "{policy:?}");
-            assert!(!fs::symlink_metadata(&real).unwrap().file_type().is_symlink());
+            assert!(
+                !fs::symlink_metadata(&real)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert_eq!(read(&real), "data");
         }
     }
@@ -2247,10 +2374,19 @@ mod tests {
         let link = t.path().join("link");
         // Relative link, as Shift+F6 rename of "link" to "a.txt" would see.
         std::os::unix::fs::symlink("a.txt", &link).unwrap();
-        let (s, _) = mv(std::slice::from_ref(&link), Path::new("a.txt"), ConflictPolicy::Overwrite);
+        let (s, _) = mv(
+            std::slice::from_ref(&link),
+            Path::new("a.txt"),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1);
         assert_eq!(read(&real), "data");
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     /// b/f="outer", b/b/f="mid", b/b/b/f="inner"; then copy or move b/b
@@ -2266,7 +2402,11 @@ mod tests {
     fn copy_dir_into_ancestor_with_same_name_rejected() {
         let t = tempfile::tempdir().unwrap();
         let src = nested_same_name_tree(t.path());
-        let (s, msgs) = copy(std::slice::from_ref(&src), t.path(), ConflictPolicy::Overwrite);
+        let (s, msgs) = copy(
+            std::slice::from_ref(&src),
+            t.path(),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1, "{:?}", errors(&msgs));
         assert_eq!(read(&t.path().join("b/f")), "outer");
         assert_eq!(read(&t.path().join("b/b/f")), "mid");
@@ -2277,7 +2417,11 @@ mod tests {
     fn move_dir_into_ancestor_with_same_name_rejected() {
         let t = tempfile::tempdir().unwrap();
         let src = nested_same_name_tree(t.path());
-        let (s, msgs) = mv(std::slice::from_ref(&src), t.path(), ConflictPolicy::Overwrite);
+        let (s, msgs) = mv(
+            std::slice::from_ref(&src),
+            t.path(),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1, "{:?}", errors(&msgs));
         assert_eq!(read(&t.path().join("b/f")), "outer");
         assert_eq!(read(&t.path().join("b/b/f")), "mid");
@@ -2308,14 +2452,22 @@ mod tests {
         write(&existing.join("secret"), "s");
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let (s, _) = copy(std::slice::from_ref(&src), &t.path().join("dst"), ConflictPolicy::Skip);
+        let (s, _) = copy(
+            std::slice::from_ref(&src),
+            &t.path().join("dst"),
+            ConflictPolicy::Skip,
+        );
         assert_eq!(s.failed, 0);
         assert_eq!(read(&existing.join("new.txt")), "n");
         let m = fs::metadata(&existing).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o700);
 
         // A directory the copy creates still gets the source's mode.
-        let (s, _) = copy(std::slice::from_ref(&src), &t.path().join("fresh"), ConflictPolicy::Skip);
+        let (s, _) = copy(
+            std::slice::from_ref(&src),
+            &t.path().join("fresh"),
+            ConflictPolicy::Skip,
+        );
         assert_eq!(s.failed, 0);
         let m = fs::metadata(t.path().join("fresh")).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o755);
@@ -2326,7 +2478,11 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let d = t.path().join("d");
         write(&d.join("a.txt"), "a");
-        let (s, _) = mv(std::slice::from_ref(&d), &d.join("new/deeper/x"), ConflictPolicy::Overwrite);
+        let (s, _) = mv(
+            std::slice::from_ref(&d),
+            &d.join("new/deeper/x"),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1);
         assert!(!d.join("new").exists());
     }
@@ -2338,7 +2494,13 @@ mod tests {
         write(&f, "f");
         let target = t.path().join("missing/sub/name.txt");
         let cancel = AtomicBool::new(true);
-        run_copy(std::slice::from_ref(&f), &target, ConflictPolicy::Overwrite, &cancel, &|_| {});
+        run_copy(
+            std::slice::from_ref(&f),
+            &target,
+            ConflictPolicy::Overwrite,
+            &cancel,
+            &|_| {},
+        );
         assert!(!t.path().join("missing").exists());
     }
 
@@ -2376,7 +2538,11 @@ mod tests {
         if !t.path().join("DOCS").exists() {
             return; // case-sensitive volume
         }
-        let (s, msgs) = mv(std::slice::from_ref(&d), Path::new("Docs"), ConflictPolicy::Ask);
+        let (s, msgs) = mv(
+            std::slice::from_ref(&d),
+            Path::new("Docs"),
+            ConflictPolicy::Ask,
+        );
         assert_eq!(s.failed, 0, "{:?}", errors(&msgs));
         let names: Vec<String> = fs::read_dir(t.path())
             .unwrap()
@@ -2389,7 +2555,10 @@ mod tests {
     fn canonical_lexical_handles_missing_parents() {
         let t = tempfile::tempdir().unwrap();
         let real = t.path().canonicalize().unwrap();
-        assert_eq!(canonical_lexical(&t.path().join("a/b/c")), real.join("a/b/c"));
+        assert_eq!(
+            canonical_lexical(&t.path().join("a/b/c")),
+            real.join("a/b/c")
+        );
     }
 
     #[test]
@@ -2401,7 +2570,15 @@ mod tests {
         write(&out.join("a.txt"), "old");
 
         let (s, _) = copy(std::slice::from_ref(&src), &out, ConflictPolicy::Skip);
-        assert_eq!(s, OpSummary { ok: 0, failed: 0, skipped: 1, cancelled: false });
+        assert_eq!(
+            s,
+            OpSummary {
+                ok: 0,
+                failed: 0,
+                skipped: 1,
+                cancelled: false
+            }
+        );
         assert_eq!(read(&out.join("a.txt")), "old");
 
         let (s, _) = copy(std::slice::from_ref(&src), &out, ConflictPolicy::Overwrite);
@@ -2438,7 +2615,10 @@ mod tests {
         write(&out.join("a.txt"), "old-a");
         write(&out.join("b.txt"), "old-b");
         write(&out.join("c.txt"), "old-c");
-        let sources: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| srcdir.join(n)).collect();
+        let sources: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|n| srcdir.join(n))
+            .collect();
 
         // First conflict: Skip; second: OverwriteAll (third must not ask).
         let asked = RefCell::new(0);
@@ -2450,7 +2630,11 @@ mod tests {
                     *a += 1;
                     *a
                 };
-                let choice = if n == 1 { ConflictChoice::Skip } else { ConflictChoice::OverwriteAll };
+                let choice = if n == 1 {
+                    ConflictChoice::Skip
+                } else {
+                    ConflictChoice::OverwriteAll
+                };
                 reply.send(choice).unwrap();
             }
         };
@@ -2531,7 +2715,11 @@ mod tests {
         fs::create_dir_all(out.join("x")).unwrap();
         write(&out.join("x/inner"), "inner");
         // out/x is a dir, so the file goes to out/x/x (into-dir semantics).
-        let (s, _) = copy(std::slice::from_ref(&src), &out.join("x"), ConflictPolicy::Overwrite);
+        let (s, _) = copy(
+            std::slice::from_ref(&src),
+            &out.join("x"),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.ok, 1);
         assert_eq!(read(&out.join("x/x")), "file");
         // Copying "x" into "out" collides with the directory out/x.
@@ -2558,7 +2746,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(progress.windows(2).all(|w| w[0].done_bytes <= w[1].done_bytes));
+        assert!(
+            progress
+                .windows(2)
+                .all(|w| w[0].done_bytes <= w[1].done_bytes)
+        );
         let last = progress.last().unwrap();
         assert_eq!(last.done_bytes, data.len() as u64);
         assert_eq!(last.total_bytes, data.len() as u64);
@@ -2579,7 +2771,10 @@ mod tests {
         assert!(!out.join("a.txt").exists());
         assert!(matches!(
             msgs.borrow().last(),
-            Some(OpMessage::Finished { cancelled: true, .. })
+            Some(OpMessage::Finished {
+                cancelled: true,
+                ..
+            })
         ));
     }
 
@@ -2641,13 +2836,21 @@ mod tests {
         let src = t.path().join("tree");
         write(&src.join("a.txt"), "a");
         fs::create_dir(src.join("inner")).unwrap();
-        let (s, _) = mv(std::slice::from_ref(&src), &src.join("inner"), ConflictPolicy::Overwrite);
+        let (s, _) = mv(
+            std::slice::from_ref(&src),
+            &src.join("inner"),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1);
         assert_eq!(read(&src.join("a.txt")), "a");
 
         let f = t.path().join("f.txt");
         write(&f, "f");
-        let (s, _) = mv(std::slice::from_ref(&f), t.path(), ConflictPolicy::Overwrite);
+        let (s, _) = mv(
+            std::slice::from_ref(&f),
+            t.path(),
+            ConflictPolicy::Overwrite,
+        );
         assert_eq!(s.failed, 1);
         assert_eq!(read(&f), "f");
     }
@@ -2778,17 +2981,27 @@ mod tests {
         let h = spawn_copy(vec![src.clone()], t.path().join("b.txt"));
         assert_eq!(h.kind, OpKind::Copy);
         let finished = h.rx.iter().find_map(|m| match m {
-            OpMessage::Finished { ok, failed, cancelled } => Some((ok, failed, cancelled)),
+            OpMessage::Finished {
+                ok,
+                failed,
+                cancelled,
+            } => Some((ok, failed, cancelled)),
             _ => None,
         });
         assert_eq!(finished, Some((1, 0, false)));
 
         let h = spawn_move(vec![t.path().join("b.txt")], t.path().join("c.txt"));
-        assert!(h.rx.iter().any(|m| matches!(m, OpMessage::Finished { ok: 1, .. })));
+        assert!(
+            h.rx.iter()
+                .any(|m| matches!(m, OpMessage::Finished { ok: 1, .. }))
+        );
         assert_eq!(read(&t.path().join("c.txt")), "a");
 
         let h = spawn_delete(vec![t.path().join("c.txt")], false);
-        assert!(h.rx.iter().any(|m| matches!(m, OpMessage::Finished { ok: 1, .. })));
+        assert!(
+            h.rx.iter()
+                .any(|m| matches!(m, OpMessage::Finished { ok: 1, .. }))
+        );
         assert!(!t.path().join("c.txt").exists());
     }
 
@@ -2879,7 +3092,10 @@ mod tests {
 
     fn find_tree() -> tempfile::TempDir {
         let t = tempfile::tempdir().unwrap();
-        write(&t.path().join("main.rs"), "fn main() { println!(\"Hello\"); }");
+        write(
+            &t.path().join("main.rs"),
+            "fn main() { println!(\"Hello\"); }",
+        );
         write(&t.path().join("src/lib.RS"), "pub fn x() {}");
         write(&t.path().join("src/deep/notes.txt"), "remember the MILK");
         write(&t.path().join(".hidden/secret.rs"), "fn hidden() {}");
@@ -2902,8 +3118,17 @@ mod tests {
     fn find_glob_case_insensitive_skips_hidden() {
         let t = find_tree();
         let (found, msgs) = find(q(t.path(), "*.rs"));
-        assert_eq!(found, vec![t.path().join("main.rs"), t.path().join("src/lib.RS")]);
-        assert!(matches!(msgs.last(), Some(FindMessage::Done { cancelled: false, .. })));
+        assert_eq!(
+            found,
+            vec![t.path().join("main.rs"), t.path().join("src/lib.RS")]
+        );
+        assert!(matches!(
+            msgs.last(),
+            Some(FindMessage::Done {
+                cancelled: false,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2966,7 +3191,13 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let mut msgs = Vec::new();
         run_find(&q(t.path(), ""), &cancel, &mut |m| msgs.push(m));
-        assert_eq!(msgs, vec![FindMessage::Done { scanned: 0, cancelled: true }]);
+        assert_eq!(
+            msgs,
+            vec![FindMessage::Done {
+                scanned: 0,
+                cancelled: true
+            }]
+        );
     }
 
     #[test]
@@ -2997,7 +3228,12 @@ mod tests {
         let z = t.path().join("a.zip");
         archive::tests::make_zip(
             &z,
-            &[("top.txt", b"top"), ("dir/one.txt", b"1"), ("dir/sub/two.txt", b"22"), ("other.txt", b"x")],
+            &[
+                ("top.txt", b"top"),
+                ("dir/one.txt", b"1"),
+                ("dir/sub/two.txt", b"22"),
+                ("other.txt", b"x"),
+            ],
         );
         let out = t.path().join("out");
         fs::create_dir(&out).unwrap();
@@ -3008,7 +3244,12 @@ mod tests {
         assert_eq!(read(&out.join("dir/sub/two.txt")), "22");
         assert!(!out.join("other.txt").exists());
         // One member to a new name.
-        let (s, _) = extract(&z, &["dir/sub/two.txt"], &out.join("renamed.txt"), ConflictPolicy::Ask);
+        let (s, _) = extract(
+            &z,
+            &["dir/sub/two.txt"],
+            &out.join("renamed.txt"),
+            ConflictPolicy::Ask,
+        );
         assert_eq!(s.failed, 0);
         assert_eq!(read(&out.join("renamed.txt")), "22");
         // No temp files left behind.
@@ -3066,8 +3307,12 @@ mod tests {
             assert_eq!((s.failed, s.cancelled), (0, false), "{name}");
             assert_eq!(s.ok, 6, "{name}"); // src, a, empty, nested, b, loose
             let index = archive::Index::read(&dest).unwrap();
-            let mut listed: Vec<String> =
-                index.list("src", false).unwrap().iter().map(|e| e.name.clone()).collect();
+            let mut listed: Vec<String> = index
+                .list("src", false)
+                .unwrap()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
             listed.sort();
             assert_eq!(listed, ["..", "a.txt", "empty", "nested"], "{name}");
             let out = t.path().join(format!("x-{name}"));
@@ -3085,7 +3330,8 @@ mod tests {
         write(&t.path().join("a.txt"), "a");
         let sources = [t.path().join("a.txt")];
         for bad in ["x.rar", "x.7z", "x.txt"] {
-            let (s, _) = collect(|c, e| run_pack(&sources, &t.path().join(bad), ConflictPolicy::Ask, c, e));
+            let (s, _) =
+                collect(|c, e| run_pack(&sources, &t.path().join(bad), ConflictPolicy::Ask, c, e));
             assert_eq!(s.failed, 1, "{bad}");
             assert!(!t.path().join(bad).exists());
         }
@@ -3100,13 +3346,28 @@ mod tests {
     fn extract_from_7z_rar_and_arj() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let t = tempfile::tempdir().unwrap();
-        let (s, _) = extract(&fixtures.join("nested.7z"), &["docs", "top.txt"], t.path(), ConflictPolicy::Ask);
+        let (s, _) = extract(
+            &fixtures.join("nested.7z"),
+            &["docs", "top.txt"],
+            t.path(),
+            ConflictPolicy::Ask,
+        );
         assert_eq!((s.ok, s.failed), (3, 0));
         assert_eq!(read(&t.path().join("docs/note.txt")), "seven zip\n");
-        let (s, _) = extract(&fixtures.join("solid.rar"), &["tiny.txt"], t.path(), ConflictPolicy::Ask);
+        let (s, _) = extract(
+            &fixtures.join("solid.rar"),
+            &["tiny.txt"],
+            t.path(),
+            ConflictPolicy::Ask,
+        );
         assert_eq!((s.ok, s.failed), (1, 0));
         assert_eq!(fs::metadata(t.path().join("tiny.txt")).unwrap().len(), 9);
-        let (s, _) = extract(&fixtures.join("method1.arj"), &["LICENSE"], t.path(), ConflictPolicy::Ask);
+        let (s, _) = extract(
+            &fixtures.join("method1.arj"),
+            &["LICENSE"],
+            t.path(),
+            ConflictPolicy::Ask,
+        );
         assert_eq!((s.ok, s.failed), (1, 0));
         assert_eq!(fs::metadata(t.path().join("LICENSE")).unwrap().len(), 11357);
     }
