@@ -59,7 +59,13 @@ Backspace at its top level leaves it. Archives are read-only:
 7z, RAR and ARJ are read with the pure-Rust `unarc-rs` crate, so no
 external tools are needed. It decodes one whole file into memory at a time,
 so F3 and quick view skip files bigger than 256 MiB inside these formats.
-F5 still extracts them. Encrypted archives are not supported.
+F5 still extracts them.
+
+Extracting from an encrypted archive asks for the password at the first
+encrypted file and asks again if it is wrong. Esc cancels the extraction.
+This works for zip (ZipCrypto and AES), 7z, RAR and ARJ. F3 and quick view
+do not ask, so view encrypted files by extracting them. A 7z or RAR archive
+that also encrypts its file list cannot be opened.
 
 Symlinks inside an archive are extracted last, and nothing is written
 through a symlink below the target folder. Entries whose names climb out of

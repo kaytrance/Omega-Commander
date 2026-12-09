@@ -442,32 +442,76 @@ fn open_tar(archive: &Path, format: Format) -> io::Result<tar::Archive<Box<dyn R
     Ok(tar::Archive::new(reader))
 }
 
+/// Asks for the password of an encrypted archive. The argument is true
+/// when the last password did not work. `None` means the user gave up.
+pub type AskPassword<'a> = dyn FnMut(bool) -> Option<String> + 'a;
+
+/// The error for an encrypted member when no password was given.
+fn no_password() -> io::Error {
+    io::Error::other("encrypted; a password is needed")
+}
+
+/// Whether `e` from `unarc-rs` says the password is missing or wrong.
+fn is_password_error(e: &unarc_rs::error::ArchiveError) -> bool {
+    use unarc_rs::error::ArchiveError as E;
+    matches!(
+        e,
+        E::PasswordRequired { .. } | E::EncryptionRequired { .. } | E::InvalidPassword { .. }
+    )
+}
+
 /// Streams the members of `archive` in stored order. `want` sees each
 /// member path first; `f` runs only for wanted members and gets the
 /// member's data (empty for folders and symlinks, whose target is in
 /// [`Member::link`]). `f` returns `Ok(false)` to stop early. A path stored
 /// twice is reported once, the first time, as in [`Index`].
+///
+/// The first encrypted member calls `ask` for a password, and a wrong
+/// password calls it again. The password that works is kept for the rest
+/// of the archive. When `ask` gives up, the call fails.
 pub fn for_each_member(
     archive: &Path,
     want: &dyn Fn(&str) -> bool,
+    ask: &mut AskPassword,
     f: &mut dyn FnMut(&Member, &mut dyn Read) -> io::Result<bool>,
 ) -> io::Result<()> {
     let format = format_of(archive).ok_or_else(|| io::Error::other("not an archive"))?;
     let mut seen = HashSet::new();
+    let mut password: Option<String> = None;
     match format {
         Format::Zip => {
             let file = BufReader::new(File::open(archive)?);
             let mut zip = zip::ZipArchive::new(file).map_err(io::Error::other)?;
             for i in 0..zip.len() {
-                let path = match zip.by_index_data(i) {
-                    Ok(e) => zip_member!(e).map(|m| m.path),
+                let (path, encrypted) = match zip.by_index_data(i) {
+                    Ok(e) => (zip_member!(e).map(|m| m.path), e.encrypted()),
                     Err(e) => return Err(io::Error::other(e)),
                 };
                 let Some(path) = path.filter(|p| want(p) && !seen.contains(p)) else {
                     continue;
                 };
                 seen.insert(path);
-                let mut file = zip.by_index(i).map_err(io::Error::other)?;
+                if encrypted {
+                    // Try the password on its own first: the file handle
+                    // borrows `zip`, so it cannot be kept from a loop.
+                    let mut wrong = false;
+                    loop {
+                        if password.is_none() || wrong {
+                            password = Some(ask(wrong).ok_or_else(no_password)?);
+                        }
+                        let pw = password.as_deref().unwrap_or_default().as_bytes();
+                        match zip.by_index_decrypt(i, pw) {
+                            Ok(_) => break,
+                            Err(zip::result::ZipError::InvalidPassword) => wrong = true,
+                            Err(e) => return Err(io::Error::other(e)),
+                        }
+                    }
+                }
+                let mut file = match password.as_deref().filter(|_| encrypted) {
+                    Some(pw) => zip.by_index_decrypt(i, pw.as_bytes()),
+                    None => zip.by_index(i),
+                }
+                .map_err(io::Error::other)?;
                 let Some(mut m) = zip_member!(file) else {
                     continue;
                 };
@@ -482,23 +526,55 @@ pub fn for_each_member(
             }
         }
         Format::SevenZ | Format::Rar | Format::Arj => {
-            let mut a = open_unarc(archive, format)?;
-            while let Some(entry) = a.next_entry().map_err(io::Error::other)? {
-                let wanted =
-                    unarc_member(&entry).filter(|m| want(&m.path) && seen.insert(m.path.clone()));
-                let Some(m) = wanted else {
-                    a.skip(&entry).map_err(io::Error::other)?;
-                    continue;
-                };
-                let data = if m.kind == MemberKind::File {
-                    a.read(&entry).map_err(io::Error::other)?
-                } else {
-                    a.skip(&entry).map_err(io::Error::other)?;
-                    Vec::new()
-                };
-                if !f(&m, &mut data.as_slice())? {
-                    break;
+            // Entries already handled. A failed read may leave the stream
+            // in the middle of an entry, so a new password means opening
+            // the archive again and skipping this many entries.
+            let mut done = 0;
+            'open: loop {
+                let mut a = open_unarc(archive, format)?;
+                if let Some(pw) = &password {
+                    a.set_password(pw.clone());
                 }
+                let mut n = 0;
+                while let Some(entry) = a.next_entry().map_err(io::Error::other)? {
+                    n += 1;
+                    if n <= done {
+                        a.skip(&entry).map_err(io::Error::other)?;
+                        continue;
+                    }
+                    let wanted =
+                        unarc_member(&entry).filter(|m| want(&m.path) && !seen.contains(&m.path));
+                    let Some(m) = wanted else {
+                        a.skip(&entry).map_err(io::Error::other)?;
+                        done = n;
+                        continue;
+                    };
+                    let data = if m.kind != MemberKind::File {
+                        a.skip(&entry).map_err(io::Error::other)?;
+                        Vec::new()
+                    } else if entry.is_encrypted() && password.is_none() {
+                        password = Some(ask(false).ok_or_else(no_password)?);
+                        continue 'open;
+                    } else {
+                        match a.read(&entry) {
+                            Ok(data) => data,
+                            // 7z reports a wrong password as a plain
+                            // decoding error, so any failure of an
+                            // encrypted entry counts as one.
+                            Err(e) if entry.is_encrypted() || is_password_error(&e) => {
+                                password = Some(ask(password.is_some()).ok_or_else(no_password)?);
+                                continue 'open;
+                            }
+                            Err(e) => return Err(io::Error::other(e)),
+                        }
+                    };
+                    done = n;
+                    seen.insert(m.path.clone());
+                    if !f(&m, &mut data.as_slice())? {
+                        break 'open;
+                    }
+                }
+                break;
             }
         }
         Format::Tar | Format::TarGz | Format::TarBz2 => {
@@ -548,7 +624,7 @@ fn read_member_head(archive: &Path, inner: &str, limit: usize) -> io::Result<(Ve
         }
     }
     let mut out: Option<io::Result<(Vec<u8>, u64)>> = None;
-    for_each_member(archive, &|p| p == inner, &mut |m, data| {
+    for_each_member(archive, &|p| p == inner, &mut |_| None, &mut |m, data| {
         out = Some(match m.kind {
             MemberKind::File => {
                 let mut buf = Vec::with_capacity(m.size.min(limit as u64) as usize);

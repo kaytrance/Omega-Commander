@@ -23,6 +23,9 @@ use crate::viewer;
 const PREVIEW_BYTES: usize = 1024 * 1024;
 /// Images bigger than this are not decoded for a preview.
 const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Longest side of a preview texture. Bigger images are scaled down so
+/// the GPU accepts them and the preview does not hold a huge texture.
+const MAX_PREVIEW_SIDE: u32 = 4096;
 /// How often a folder count in progress is shown.
 const DIR_UPDATE_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -38,7 +41,12 @@ pub struct DirStats {
 
 enum Loaded {
     Text(Box<viewer::Loaded>),
-    Image { bytes: Arc<[u8]>, size: u64 },
+    Image {
+        image: egui::ColorImage,
+        /// Width and height of the original image.
+        dims: [u32; 2],
+        size: u64,
+    },
 }
 
 enum Content {
@@ -47,8 +55,8 @@ enum Content {
     Loading(Receiver<Result<Loaded, String>>),
     Text(Box<viewer::Loaded>),
     Image {
-        uri: String,
-        bytes: Arc<[u8]>,
+        texture: egui::TextureHandle,
+        dims: [u32; 2],
         size: u64,
     },
     Folder {
@@ -93,14 +101,14 @@ impl QuickView {
         }
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
-        if let Content::Image { uri, .. } = &self.content {
-            ctx.forget_image(uri);
-        }
         self.target = path;
+        let max_side = ctx
+            .input(|i| i.max_texture_side)
+            .min(MAX_PREVIEW_SIDE as usize) as u32;
         self.content = match entry.filter(|e| !e.is_parent) {
             None => Content::Empty,
             Some(e) if e.is_dir => self.start_folder(&e.path),
-            Some(e) => start_file(&e.path, e.size),
+            Some(e) => start_file(&e.path, e.size, max_side),
         };
     }
 
@@ -125,15 +133,17 @@ impl QuickView {
     }
 
     /// Picks up finished reads. Returns whether one is still running.
-    fn poll(&mut self) -> bool {
+    fn poll(&mut self, ctx: &egui::Context) -> bool {
         match &mut self.content {
             Content::Loading(rx) => match rx.try_recv() {
                 Ok(Ok(Loaded::Text(l))) => self.content = Content::Text(l),
-                Ok(Ok(Loaded::Image { bytes, size })) => {
-                    let path = self.target.as_deref().unwrap_or(Path::new("image"));
-                    // The extension in the URI tells the loader the format.
-                    let uri = format!("bytes://quickview/{}", path.display());
-                    self.content = Content::Image { uri, bytes, size };
+                Ok(Ok(Loaded::Image { image, dims, size })) => {
+                    let texture = ctx.load_texture("quickview", image, Default::default());
+                    self.content = Content::Image {
+                        texture,
+                        dims,
+                        size,
+                    };
                 }
                 Ok(Err(e)) => self.content = Content::Failed(e),
                 Err(TryRecvError::Empty) => return true,
@@ -164,7 +174,7 @@ impl QuickView {
 
     /// Draws the preview into `ui`, which should be exactly the pane's area.
     pub fn show(&mut self, ui: &mut egui::Ui, colors: &PaneColors) {
-        if self.poll() {
+        if self.poll(ui.ctx()) {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         let full = ui.max_rect();
@@ -259,21 +269,17 @@ impl QuickView {
                 }
                 String::new()
             }
-            Content::Image { uri, bytes, size } => {
-                let image =
-                    egui::Image::from_bytes(uri.clone(), egui::load::Bytes::Shared(bytes.clone()))
-                        .max_size(ui.available_size())
-                        .maintain_aspect_ratio(true)
-                        .fit_to_exact_size(ui.available_size());
+            Content::Image {
+                texture,
+                dims,
+                size,
+            } => {
+                let image = egui::Image::new(texture)
+                    .max_size(ui.available_size())
+                    .maintain_aspect_ratio(true)
+                    .fit_to_exact_size(ui.available_size());
                 ui.centered_and_justified(|ui| ui.add(image));
-                let dims = ui
-                    .ctx()
-                    .try_load_texture(uri, Default::default(), Default::default())
-                    .ok()
-                    .and_then(|p| p.size())
-                    .map(|s| format!("{}×{}, ", s.x as u32, s.y as u32))
-                    .unwrap_or_default();
-                format!("{dims}{}", entries::format_size(*size))
+                format!("{}×{}, {}", dims[0], dims[1], entries::format_size(*size))
             }
             Content::Text(l) => {
                 let font = TextStyle::Monospace.resolve(ui.style());
@@ -334,7 +340,7 @@ fn is_image(path: &Path) -> bool {
         .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.as_str()))
 }
 
-fn start_file(path: &Path, size: Option<u64>) -> Content {
+fn start_file(path: &Path, size: Option<u64>, max_side: u32) -> Content {
     if is_image(path) && size.is_some_and(|s| s > MAX_IMAGE_BYTES) {
         return Content::Failed(format!(
             "The image is {}; quick view decodes images up to {}.",
@@ -347,7 +353,7 @@ fn start_file(path: &Path, size: Option<u64>) -> Content {
     let spawned = std::thread::Builder::new()
         .name("omc-quickview".into())
         .spawn(move || {
-            let _ = tx.send(load(&p));
+            let _ = tx.send(load(&p, max_side));
         });
     match spawned {
         Ok(_) => Content::Loading(rx),
@@ -356,19 +362,35 @@ fn start_file(path: &Path, size: Option<u64>) -> Content {
 }
 
 /// Reads a file (or archive member) for the preview. Blocking.
-fn load(path: &Path) -> Result<Loaded, String> {
+fn load(path: &Path, max_side: u32) -> Result<Loaded, String> {
     if is_image(path) {
         let (data, size) =
             archive::read_head(path, MAX_IMAGE_BYTES as usize + 1).map_err(|e| e.to_string())?;
         if data.len() as u64 > MAX_IMAGE_BYTES {
             return Err("The image is too big for quick view.".into());
         }
-        return Ok(Loaded::Image {
-            bytes: data.into(),
-            size,
-        });
+        let (image, dims) = decode_image(&data, max_side)?;
+        return Ok(Loaded::Image { image, dims, size });
     }
     viewer::load(path, PREVIEW_BYTES).map(|l| Loaded::Text(Box::new(l)))
+}
+
+/// Decodes an image and scales it down so neither side exceeds
+/// `max_side`. Returns the pixels and the original width and height.
+fn decode_image(data: &[u8], max_side: u32) -> Result<(egui::ColorImage, [u32; 2]), String> {
+    let img = image::load_from_memory(data).map_err(|e| format!("cannot decode the image: {e}"))?;
+    let dims = [img.width(), img.height()];
+    let img = if dims[0] > max_side || dims[1] > max_side {
+        img.resize(max_side, max_side, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.into_rgba8();
+    let px = [rgba.width() as usize, rgba.height() as usize];
+    Ok((
+        egui::ColorImage::from_rgba_unmultiplied(px, rgba.as_raw()),
+        dims,
+    ))
 }
 
 /// Counts the files, folders and bytes under `dir` without following
@@ -448,18 +470,49 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let txt = t.path().join("a.txt");
         fs::write(&txt, b"one\ntwo\n").unwrap();
-        match load(&txt).unwrap() {
+        match load(&txt, 64).unwrap() {
             Loaded::Text(l) => assert_eq!(l.line_starts.len(), 2),
             Loaded::Image { .. } => panic!("text expected"),
         }
         let png = t.path().join("p.PNG");
-        fs::write(&png, b"\x89PNG fake").unwrap();
-        assert!(matches!(load(&png).unwrap(), Loaded::Image { size: 9, .. }));
+        image::RgbaImage::new(3, 2)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        let size = fs::metadata(&png).unwrap().len();
+        match load(&png, 64).unwrap() {
+            Loaded::Image {
+                image,
+                dims,
+                size: s,
+            } => {
+                assert_eq!((image.resolution(), dims, s), ([3, 2], [3, 2], size));
+            }
+            Loaded::Text(_) => panic!("image expected"),
+        }
+        let fake = t.path().join("fake.png");
+        fs::write(&fake, b"\x89PNG fake").unwrap();
+        assert!(load(&fake, 64).is_err());
         let z = t.path().join("z.zip");
         crate::archive::tests::make_zip(&z, &[("in/n.txt", b"zipped")]);
-        match load(&z.join("in").join("n.txt")).unwrap() {
+        match load(&z.join("in").join("n.txt"), 64).unwrap() {
             Loaded::Text(l) => assert_eq!(l.text, "zipped"),
             Loaded::Image { .. } => panic!("text expected"),
+        }
+    }
+
+    #[test]
+    fn large_images_are_scaled_to_the_texture_limit() {
+        let t = tempfile::tempdir().unwrap();
+        let png = t.path().join("wide.png");
+        image::RgbaImage::new(400, 100)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        match load(&png, 100).unwrap() {
+            Loaded::Image { image, dims, .. } => {
+                assert_eq!(dims, [400, 100]);
+                assert_eq!(image.resolution(), [100, 25]);
+            }
+            Loaded::Text(_) => panic!("image expected"),
         }
     }
 
@@ -474,7 +527,7 @@ mod tests {
         q.set_target(&ctx, Some(&file));
         assert!(matches!(q.content, Content::Loading(_)));
         for _ in 0..200 {
-            if !q.poll() {
+            if !q.poll(&ctx) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));

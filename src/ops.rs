@@ -84,6 +84,14 @@ pub enum OpMessage {
         dst: PathBuf,
         reply: Sender<ConflictChoice>,
     },
+    /// An archive member is encrypted. The worker blocks until a password
+    /// is sent on `reply`, `wrong` is true when the last one did not work.
+    /// Dropping the sender, or setting the cancel flag, cancels the operation.
+    Password {
+        archive: PathBuf,
+        wrong: bool,
+        reply: Sender<String>,
+    },
     Error {
         path: PathBuf,
         msg: String,
@@ -312,6 +320,33 @@ impl<'a> Ctx<'a> {
                 self.cancel.store(true, Ordering::SeqCst);
                 self.summary.cancelled = true;
                 Resolution::Cancel
+            }
+        }
+    }
+
+    /// Asks the UI for the password of `archive`. Takes the parts of a
+    /// `Ctx` it needs, so it can run while the `Ctx` is borrowed. `None`
+    /// cancels the operation.
+    fn ask_password(
+        emit: &dyn Fn(OpMessage),
+        cancel: &AtomicBool,
+        archive: &Path,
+        wrong: bool,
+    ) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        emit(OpMessage::Password {
+            archive: archive.to_path_buf(),
+            wrong,
+            reply: tx,
+        });
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(pw) => return Some(pw),
+                Err(RecvTimeoutError::Timeout) if !cancel.load(Ordering::SeqCst) => {}
+                Err(_) => {
+                    cancel.store(true, Ordering::SeqCst);
+                    return None;
+                }
             }
         }
     }
@@ -1443,9 +1478,11 @@ pub fn run_extract(
         Some((full, dst.clone()))
     };
     let mut links = Vec::new();
+    let mut ask = |wrong| Ctx::ask_password(emit, cancel, &index.archive, wrong);
     let result = archive::for_each_member(
         &index.archive,
         &|p| dest_for(p).is_some(),
+        &mut ask,
         &mut |m, data| {
             if ctx.cancelled() {
                 return Ok(false);
@@ -3370,5 +3407,90 @@ mod tests {
         );
         assert_eq!((s.ok, s.failed), (1, 0));
         assert_eq!(fs::metadata(t.path().join("LICENSE")).unwrap().len(), 11357);
+    }
+    /// Extracts `member` of `archive_path`, answering each password prompt
+    /// with the next of `answers`; running out of answers cancels. Returns
+    /// the summary and the `wrong` flag of every prompt.
+    fn extract_with_passwords(
+        archive_path: &Path,
+        member: &str,
+        target: &Path,
+        answers: &[&str],
+    ) -> (OpSummary, Vec<bool>) {
+        let index = archive::Index::read(archive_path).unwrap();
+        let members = vec![member.to_string()];
+        let prompts = RefCell::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let emit = |m: OpMessage| {
+            if let OpMessage::Password { wrong, reply, .. } = m {
+                let mut p = prompts.borrow_mut();
+                if let Some(a) = answers.get(p.len()) {
+                    reply.send(a.to_string()).unwrap();
+                }
+                p.push(wrong);
+            }
+        };
+        let s = run_extract(
+            &index,
+            &members,
+            target,
+            ConflictPolicy::Ask,
+            &cancel,
+            &emit,
+        );
+        (s, prompts.into_inner())
+    }
+
+    #[test]
+    fn extract_encrypted_zip_asks_for_password() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let t = tempfile::tempdir().unwrap();
+        let z = fixtures.join("zipcrypto.zip");
+        let (s, prompts) = extract_with_passwords(&z, "secret.txt", t.path(), &["nope", "pass123"]);
+        assert_eq!((s.ok, s.failed, s.cancelled), (1, 0, false));
+        assert_eq!(prompts, [false, true]);
+        assert_eq!(read(&t.path().join("secret.txt")), "secret text\n");
+    }
+
+    #[test]
+    fn extract_aes_zip_asks_for_password() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let z = t.path().join("aes.zip");
+        let mut w = zip::ZipWriter::new(File::create(&z).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .with_aes_encryption(zip::AesMode::Aes256, "pw");
+        w.start_file("a.txt", opts).unwrap();
+        w.write_all(b"aes data").unwrap();
+        w.finish().unwrap();
+        let out = t.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let (s, prompts) = extract_with_passwords(&z, "a.txt", &out, &["pw"]);
+        assert_eq!((s.ok, s.failed), (1, 0));
+        assert_eq!(prompts, [false]);
+        assert_eq!(read(&out.join("a.txt")), "aes data");
+    }
+
+    #[test]
+    fn extract_encrypted_7z_asks_for_password() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let t = tempfile::tempdir().unwrap();
+        let a = fixtures.join("encrypted.7z");
+        let (s, prompts) = extract_with_passwords(&a, "secret.txt", t.path(), &["nope", "pass123"]);
+        assert_eq!((s.ok, s.failed, s.cancelled), (1, 0, false));
+        assert_eq!(prompts, [false, true]);
+        assert_eq!(read(&t.path().join("secret.txt")), "secret text\n");
+    }
+
+    #[test]
+    fn extract_cancels_when_password_prompt_is_dismissed() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let t = tempfile::tempdir().unwrap();
+        let z = fixtures.join("zipcrypto.zip");
+        let (s, prompts) = extract_with_passwords(&z, "secret.txt", t.path(), &[]);
+        assert!(s.cancelled);
+        assert_eq!((s.ok, s.failed), (0, 0));
+        assert_eq!(prompts, [false]);
+        assert!(!t.path().join("secret.txt").exists());
     }
 }

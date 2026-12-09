@@ -83,12 +83,21 @@ struct PendingConflict {
     reply: Sender<ConflictChoice>,
 }
 
+struct PendingPassword {
+    archive: PathBuf,
+    wrong: bool,
+    text: String,
+    focus: bool,
+    reply: Sender<String>,
+}
+
 struct RunningOp {
     handle: OpHandle,
     title: String,
     progress: Progress,
     errors: Vec<String>,
     conflict: Option<PendingConflict>,
+    password: Option<PendingPassword>,
     /// After finishing, put the active pane's cursor on this path if it is
     /// in the listed directory.
     select_after: Option<PathBuf>,
@@ -650,6 +659,7 @@ impl OmegaApp {
             progress: Progress::default(),
             errors: Vec::new(),
             conflict: None,
+            password: None,
             select_after,
             open_after: None,
             cancel_requested: false,
@@ -927,6 +937,19 @@ impl OmegaApp {
                 Ok(OpMessage::Progress(p)) => op.progress = p,
                 Ok(OpMessage::Conflict { src, dst, reply }) => {
                     op.conflict = Some(PendingConflict { src, dst, reply });
+                }
+                Ok(OpMessage::Password {
+                    archive,
+                    wrong,
+                    reply,
+                }) => {
+                    op.password = Some(PendingPassword {
+                        archive,
+                        wrong,
+                        text: String::new(),
+                        focus: true,
+                        reply,
+                    });
                 }
                 Ok(OpMessage::Error { path, msg }) => {
                     op.errors.push(format!("{}: {msg}", path.display()));
@@ -1685,7 +1708,49 @@ impl OmegaApp {
                 cancel = true;
             }
         });
-        if let Some(c) = &op.conflict {
+        if let Some(pw) = &mut op.password {
+            let mut submit = false;
+            let mut give_up = false;
+            egui::Modal::new(Id::unique("omega_password")).show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.heading("Password");
+                ui.label("The archive is encrypted:");
+                ui.label(RichText::new(pw.archive.display().to_string()).monospace());
+                if pw.wrong {
+                    ui.label(
+                        RichText::new("Wrong password, or the data is damaged. Try again.")
+                            .color(ui.visuals().error_fg_color),
+                    );
+                }
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut pw.text)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                );
+                if std::mem::take(&mut pw.focus) {
+                    te.request_focus();
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    submit |= ui.button("OK (Enter)").clicked();
+                    give_up |= ui.button("Cancel (Esc)").clicked();
+                });
+            });
+            if !give_up && ctx.input_mut(|i| take_key(i, Modifiers::NONE, Key::Enter)) {
+                submit = true;
+            }
+            if ctx.input_mut(|i| take_key(i, Modifiers::NONE, Key::Escape)) {
+                give_up = true;
+            }
+            if give_up {
+                // Dropping the sender cancels the operation.
+                op.password = None;
+                op.handle.request_cancel();
+                op.cancel_requested = true;
+            } else if submit && let Some(pw) = op.password.take() {
+                let _ = pw.reply.send(pw.text);
+            }
+        } else if let Some(c) = &op.conflict {
             egui::Modal::new(Id::unique("omega_conflict")).show(ctx, |ui| {
                 ui.set_width(520.0);
                 ui.heading("File exists");
@@ -1743,6 +1808,7 @@ impl OmegaApp {
             if let Some(c) = op.conflict.take() {
                 let _ = c.reply.send(ConflictChoice::Cancel);
             }
+            op.password = None;
         }
     }
 
