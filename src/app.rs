@@ -49,6 +49,11 @@ enum Dialog {
         name: String,
         focus: bool,
     },
+    /// Shift+F2: type or paste a path for the active pane.
+    GoTo {
+        path: String,
+        focus: bool,
+    },
     /// Mark (+) or unmark (-) by pattern.
     Select {
         mark: bool,
@@ -918,6 +923,12 @@ impl OmegaApp {
             Action::Move_ => self.cmd_transfer(TransferKind::Move, false),
             Action::Rename => self.cmd_transfer(TransferKind::Move, true),
             Action::MkDir => self.cmd_mkdir(),
+            Action::GoTo => {
+                self.dialog = Some(Dialog::GoTo {
+                    path: String::new(),
+                    focus: true,
+                });
+            }
             Action::Find => self.cmd_find(),
             Action::Delete => self.cmd_delete(false),
             Action::DeletePermanent => self.cmd_delete(true),
@@ -1230,6 +1241,43 @@ impl OmegaApp {
                 if go || (keep && enter_pressed) {
                     let (kind, sources, target) = (*kind, std::mem::take(sources), target.clone());
                     self.start_transfer(kind, sources, &target);
+                    keep = false;
+                } else if resp.should_close() {
+                    keep = false;
+                }
+            }
+            Dialog::GoTo { path, focus } => {
+                let mut go = false;
+                let resp = modal.show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    ui.heading("Go to folder");
+                    ui.label("Path (a file path opens its folder with the cursor on it):");
+                    let te = ui.add(
+                        egui::TextEdit::singleline(path)
+                            .desired_width(f32::INFINITY)
+                            .font(TextStyle::Monospace),
+                    );
+                    if std::mem::take(focus) {
+                        te.request_focus();
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK (Enter)").clicked() {
+                            go = true;
+                        }
+                        if ui.button("Cancel (Esc)").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+                // Enter on a focused Cancel button clicks it (keep = false);
+                // it must not also run the default action.
+                let enter_pressed = enter(ctx);
+                if go || (keep && enter_pressed) {
+                    let path = path.clone();
+                    if let Err(e) = self.active_pane().go_to_typed_path(&path) {
+                        self.set_status(e, true);
+                    }
                     keep = false;
                 } else if resp.should_close() {
                     keep = false;
@@ -2070,6 +2118,7 @@ enum Action {
     Move_,
     Rename,
     MkDir,
+    GoTo,
     Find,
     Delete,
     DeletePermanent,
@@ -2290,6 +2339,10 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
                         "F2",
                         "Favourites: jump to a saved folder, add the current one, remove entries",
                     ),
+                    (
+                        "Shift+F2",
+                        "Go to a typed or pasted path in the active pane",
+                    ),
                     ("F3", "View the file (text or hex); on a folder, open it"),
                     ("F4", "Edit the file in the external editor"),
                     ("F5", "Copy to the other pane; in an archive, extract"),
@@ -2497,6 +2550,7 @@ fn fkey_binding(mods: Modifiers, n: usize) -> Option<(&'static str, Action)> {
         (1, 5) => ("Pack", Action::Pack),
         (1, 7) => ("Find", Action::Find),
         // Shift.
+        (2, 2) => ("Go to", Action::GoTo),
         (2, 3) => ("Quick view", Action::QuickView),
         (2, 6) => ("Rename", Action::Rename),
         (2, 8) => ("Del perm", Action::DeletePermanent),
@@ -3252,6 +3306,19 @@ mod tests {
         assert!(h.app.dialog.is_none());
         assert!(h.left().join("newdir").is_dir());
         assert_eq!(h.cursor_name(), "newdir");
+    }
+
+    #[test]
+    fn ui_goto_dialog_changes_active_pane_folder() {
+        let mut h = Harness::new();
+        let target = h.left().join("goto_target");
+        std::fs::create_dir(&target).unwrap();
+        h.press_mod(Key::F2, Modifiers::SHIFT);
+        assert!(matches!(h.app.dialog, Some(Dialog::GoTo { .. })));
+        h.type_text(&target.to_string_lossy());
+        h.press(Key::Enter);
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.panes[h.app.active].path, target);
     }
 
     #[test]

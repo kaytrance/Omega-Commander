@@ -10,6 +10,9 @@ Midnight Commander. It is written in Rust with egui.
 - Two panes. Tab switches between them. Ctrl+Left or Ctrl+Right shows the
   folder under the cursor in the left or right pane. On ".." or a file it
   shows the current pane's folder instead.
+- Shift+F2 asks for a path and opens it in the active pane. You can type
+  or paste it, with or without surrounding quotes. A file path opens its
+  folder with the cursor on the file.
 - Columns you can show or hide per pane. Name, size and modified are on by
   default, and you can add a type column. Right-click a column header to
   change them.

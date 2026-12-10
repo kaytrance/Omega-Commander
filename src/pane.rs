@@ -917,7 +917,7 @@ impl Pane {
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let typed = self.path_edit.take().unwrap_or_default();
                 if enter {
-                    self.go_to_typed_path(&typed);
+                    let _ = self.go_to_typed_path(&typed);
                 }
             }
             return;
@@ -946,11 +946,17 @@ impl Pane {
     }
 
     /// Navigates to a typed path. A file path opens its directory with the
-    /// cursor on the file.
-    pub fn go_to_typed_path(&mut self, typed: &str) {
-        let typed = typed.trim();
+    /// cursor on the file. Surrounding quotes, as left by "copy as path",
+    /// are dropped.
+    pub fn go_to_typed_path(&mut self, typed: &str) -> Result<(), String> {
+        let mut typed = typed.trim();
+        for q in ['"', '\''] {
+            if let Some(inner) = typed.strip_prefix(q).and_then(|t| t.strip_suffix(q)) {
+                typed = inner.trim();
+            }
+        }
         if typed.is_empty() {
-            return;
+            return Ok(());
         }
         let mut p = expand_tilde(typed);
         if p.is_relative() {
@@ -960,10 +966,9 @@ impl Pane {
             && let (Some(parent), Some(name)) = (p.parent(), p.file_name())
         {
             let name = name.to_string_lossy().into_owned();
-            let _ = self.navigate(parent, Some(&name));
-            return;
+            return self.navigate(parent, Some(&name));
         }
-        let _ = self.navigate(&p, None);
+        self.navigate(&p, None)
     }
 
     /// Column widths: (name, size, modified, type).
@@ -1574,11 +1579,17 @@ mod tests {
     fn typed_path_to_file_selects_it() {
         let t = setup();
         let mut p = pane(&t.path().join("dir_a"));
-        p.go_to_typed_path(&t.path().join("file2.rs").to_string_lossy());
+        p.go_to_typed_path(&t.path().join("file2.rs").to_string_lossy())
+            .unwrap();
         assert_eq!(p.path, t.path());
         assert_eq!(p.cursor_entry().unwrap().name, "file2.rs");
-        p.go_to_typed_path("dir_b");
+        p.go_to_typed_path("dir_b").unwrap();
         assert_eq!(p.path, t.path().join("dir_b"));
+        p.go_to_typed_path(&format!("'{}'", t.path().join("dir_a").display()))
+            .unwrap();
+        assert_eq!(p.path, t.path().join("dir_a"));
+        assert!(p.go_to_typed_path("no_such_dir").is_err());
+        assert_eq!(p.path, t.path().join("dir_a"));
     }
 
     #[test]
