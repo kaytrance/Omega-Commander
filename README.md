@@ -26,9 +26,10 @@ Midnight Commander. It is written in Rust with egui.
 - File type icons from a Nerd Font, with plain Unicode symbols when no Nerd
   Font is installed.
 - A built-in viewer, external editor. The viewer (F3) colors the syntax of
-  C/C++, JavaScript/TypeScript, JSON, Python, Rust, shell, SQL, TOML and YAML
-  files up to 1 MiB. It picks the language from the file extension or the
-  `#!` line.
+  C/C++, JavaScript/TypeScript, JSON, Markdown, Python, Rust, shell, SQL, TOML
+  and YAML files up to 1 MiB. It picks the language from the file extension
+  or the `#!` line. Fenced code blocks in Markdown get colors too when the
+  fence names one of these languages.
 - Zip, 7z, RAR, ARJ, tar, tar.gz and tar.bz2 archives open like folders.
   See Archives.
 - Quick view (Shift+F3): the other pane previews the file or folder under the

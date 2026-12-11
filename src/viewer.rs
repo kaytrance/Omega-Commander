@@ -20,7 +20,7 @@ use std::time::Duration;
 use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Key, Modifiers, RichText, TextStyle};
-use egui_extras::syntax_highlighting::{self, CodeTheme};
+use egui_extras::syntax_highlighting::{self, CodeTheme, TokenType};
 
 /// Maximum number of bytes read from a file for viewing.
 pub const MAX_VIEW_BYTES: usize = 8 * 1024 * 1024;
@@ -315,27 +315,38 @@ fn prepare_text(data: &[u8]) -> (String, Vec<usize>, usize) {
     (text, starts, max)
 }
 
-/// Language name for `egui_extras`' highlighter, picked from the file name or,
-/// failing that, from a `#!` line. `None` means no syntax colors.
+/// Language name used for Markdown. `egui_extras` has no Markdown support, so
+/// the viewer colors it itself (see [`push_markdown_spans`]).
+const MARKDOWN: &str = "md";
+
+/// Language for a file extension or a fenced code block's info string
+/// ("rust", "python"). Names are `egui_extras`' language names, or [`MARKDOWN`].
+fn language_for_name(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "c++" => Some("cpp"),
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "javascript"
+        | "typescript" => Some("js"),
+        "json" | "jsonc" | "json5" => Some("json"),
+        "py" | "pyi" | "pyw" | "python" => Some("py"),
+        "rs" | "rust" => Some("rs"),
+        "sh" | "bash" | "zsh" | "shell" => Some("sh"),
+        "sql" => Some("sql"),
+        "toml" => Some("toml"),
+        "yaml" | "yml" => Some("yaml"),
+        "md" | "markdown" => Some(MARKDOWN),
+        _ => None,
+    }
+}
+
+/// Language to highlight `path` as, picked from the extension, the file name
+/// or, failing that, a `#!` line. `None` means no syntax colors.
 pub fn highlight_language(path: &Path, text: &str) -> Option<&'static str> {
-    let ext = path
+    if let Some(lang) = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    let by_ext = match ext.as_deref() {
-        Some("c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx") => Some("cpp"),
-        Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx") => Some("js"),
-        Some("json" | "jsonc" | "json5") => Some("json"),
-        Some("py" | "pyi" | "pyw") => Some("py"),
-        Some("rs") => Some("rs"),
-        Some("sh" | "bash" | "zsh") => Some("sh"),
-        Some("sql") => Some("sql"),
-        Some("toml") => Some("toml"),
-        Some("yaml" | "yml") => Some("yaml"),
-        _ => None,
-    };
-    if by_ext.is_some() {
-        return by_ext;
+        .and_then(language_for_name)
+    {
+        return Some(lang);
     }
     match path.file_name().and_then(|n| n.to_str()) {
         Some("Cargo.lock") => return Some("toml"),
@@ -358,11 +369,23 @@ pub fn highlight_language(path: &Path, text: &str) -> Option<&'static str> {
     }
 }
 
-/// Color of the text from `start` up to the next span's `start`.
+/// Color of the text from `start` up to the next span's `start`. `None` is
+/// the normal text color.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Span {
     start: usize,
-    color: Color32,
+    color: Option<Color32>,
+}
+
+/// Appends a span, keeping `spans` sorted and free of no-op color changes.
+/// A span at the same offset as the last one replaces it.
+fn push_span(spans: &mut Vec<Span>, start: usize, color: Option<Color32>) {
+    if spans.last().is_some_and(|s| s.start == start) {
+        spans.pop();
+    }
+    if spans.last().and_then(|s| s.color) != color {
+        spans.push(Span { start, color });
+    }
 }
 
 /// Highlights `text` as `language` and returns its color runs, sorted by
@@ -370,25 +393,266 @@ struct Span {
 /// never locks the UI's context.
 fn compute_spans(text: &str, language: &str, theme: &CodeTheme) -> Vec<Span> {
     let ctx = egui::Context::default();
-    let job = syntax_highlighting::highlight(&ctx, &egui::Style::default(), theme, text, language);
-    let mut spans: Vec<Span> = Vec::new();
-    for section in &job.sections {
-        let color = section.format.color;
-        // Whitespace is transparent; let it keep the previous run's color so
-        // neighbouring runs of one color merge.
-        if color == Color32::TRANSPARENT || spans.last().is_some_and(|s| s.color == color) {
-            continue;
-        }
-        spans.push(Span {
-            start: section.byte_range.start.into(),
-            color,
-        });
+    let mut spans = Vec::new();
+    if language == MARKDOWN {
+        push_markdown_spans(&mut spans, &ctx, text, theme);
+    } else {
+        push_code_spans(&mut spans, &ctx, text, 0, language, theme);
     }
     spans
 }
 
+/// Highlights `code`, which starts at byte `offset` of the whole text, with
+/// `egui_extras`' highlighter.
+fn push_code_spans(
+    spans: &mut Vec<Span>,
+    ctx: &egui::Context,
+    code: &str,
+    offset: usize,
+    language: &str,
+    theme: &CodeTheme,
+) {
+    let job = syntax_highlighting::highlight(ctx, &egui::Style::default(), theme, code, language);
+    for section in &job.sections {
+        let color = section.format.color;
+        // Whitespace is transparent. Letting it keep the previous color
+        // merges neighbouring runs of one color.
+        if color != Color32::TRANSPARENT {
+            let start: usize = section.byte_range.start.into();
+            push_span(spans, offset + start, Some(color));
+        }
+    }
+}
+
+/// Colors for Markdown, taken from the code theme so they match other files.
+struct MdColors {
+    heading: Option<Color32>,
+    marker: Option<Color32>,
+    code: Option<Color32>,
+    dim: Option<Color32>,
+    emphasis: Option<Color32>,
+    link: Option<Color32>,
+}
+
+/// Colors Markdown line by line: headings, block quotes, rules, list markers,
+/// fenced code blocks (highlighted when the info string names a known
+/// language), inline code, `**bold**`/`*italic*` and `[links](url)`.
+fn push_markdown_spans(spans: &mut Vec<Span>, ctx: &egui::Context, text: &str, theme: &CodeTheme) {
+    let color = |t| Some(theme.format(t).color);
+    let c = MdColors {
+        heading: color(TokenType::Keyword),
+        marker: color(TokenType::Keyword),
+        code: color(TokenType::StringLiteral),
+        dim: color(TokenType::Comment),
+        emphasis: color(TokenType::Function),
+        link: color(TokenType::Literal),
+    };
+    // Open fence: its char, its length, the code language, where the code starts.
+    let mut fence: Option<(u8, usize, Option<&'static str>, usize)> = None;
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        let start = pos;
+        pos += line.len();
+        let body = line.trim_end_matches('\n');
+        let indent = body.len() - body.trim_start_matches(' ').len();
+        let trimmed = &body[indent..];
+
+        if let Some((ch, len, lang, code_start)) = fence {
+            if indent < 4 && closes_fence(trimmed, ch, len) {
+                if let Some(lang) = lang {
+                    push_code_spans(
+                        spans,
+                        ctx,
+                        &text[code_start..start],
+                        code_start,
+                        lang,
+                        theme,
+                    );
+                }
+                push_span(spans, start, c.dim);
+                push_span(spans, pos, None);
+                fence = None;
+            }
+            continue;
+        }
+        if indent < 4
+            && let Some((ch, len, info)) = opens_fence(trimmed)
+        {
+            let lang = info
+                .split_whitespace()
+                .next()
+                .and_then(language_for_name)
+                .filter(|l| *l != MARKDOWN);
+            push_span(spans, start, c.dim);
+            push_span(spans, pos, if lang.is_some() { None } else { c.code });
+            fence = Some((ch, len, lang, pos));
+            continue;
+        }
+        let whole_line = if is_heading(trimmed) {
+            Some(c.heading)
+        } else if trimmed.starts_with('>') || is_rule(trimmed) {
+            Some(c.dim)
+        } else {
+            None
+        };
+        if let Some(color) = whole_line {
+            push_span(spans, start, color);
+            push_span(spans, pos, None);
+            continue;
+        }
+        let mut rest = start + indent;
+        if let Some(n) = list_marker_len(trimmed) {
+            push_span(spans, rest, c.marker);
+            push_span(spans, rest + n, None);
+            rest += n;
+        }
+        push_inline_spans(spans, &text[rest..start + body.len()], rest, &c);
+    }
+    // A fence left open runs to the end of the text.
+    if let Some((_, _, Some(lang), code_start)) = fence {
+        push_code_spans(spans, ctx, &text[code_start..], code_start, lang, theme);
+    }
+}
+
+/// "```rust" or "~~~": the fence char, the fence length and the info string.
+fn opens_fence(line: &str) -> Option<(u8, usize, &str)> {
+    let ch = *line.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = run_len(line.as_bytes(), 0, ch);
+    let info = &line[len..];
+    // A backtick fence's info string cannot hold backticks: "```x```" is inline code.
+    (len >= 3 && !(ch == b'`' && info.contains('`'))).then_some((ch, len, info.trim()))
+}
+
+fn closes_fence(line: &str, ch: u8, len: usize) -> bool {
+    let n = run_len(line.as_bytes(), 0, ch);
+    n >= len && line[n..].trim().is_empty()
+}
+
+/// "# Title" up to "###### Title".
+fn is_heading(line: &str) -> bool {
+    let n = run_len(line.as_bytes(), 0, b'#');
+    (1..=6).contains(&n)
+        && line[n..]
+            .chars()
+            .next()
+            .is_none_or(|c| c == ' ' || c == '\t')
+}
+
+/// A thematic break ("---", "* * *") or a setext heading underline ("===").
+fn is_rule(line: &str) -> bool {
+    let Some(ch) = line.chars().next() else {
+        return false;
+    };
+    matches!(ch, '-' | '*' | '_' | '=')
+        && line.chars().all(|c| c == ch || c == ' ')
+        && line.chars().filter(|&c| c == ch).count() >= 3
+}
+
+/// Byte length of a list marker and the space after it: "- ", "* ", "+ ",
+/// "1. " or "1) ".
+fn list_marker_len(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    let n = match b.get(digits)? {
+        b'-' | b'*' | b'+' if digits == 0 => 1,
+        b'.' | b')' if (1..=9).contains(&digits) => digits + 1,
+        _ => return None,
+    };
+    matches!(b.get(n), Some(b' ' | b'\t')).then_some(n + 1)
+}
+
+/// Number of `ch` bytes in a row starting at `b[i]`.
+fn run_len(b: &[u8], i: usize, ch: u8) -> usize {
+    b[i..].iter().take_while(|&&c| c == ch).count()
+}
+
+/// Colors inline code, emphasis and links in `line`, which starts at byte
+/// `offset` of the whole text. All markers are ASCII, so every span starts on
+/// a char boundary.
+fn push_inline_spans(spans: &mut Vec<Span>, line: &str, offset: usize, c: &MdColors) {
+    let b = line.as_bytes();
+    let find = |from: usize, pat: &[u8]| {
+        b.get(from..)
+            .and_then(|tail| tail.windows(pat.len()).position(|w| w == pat))
+            .map(|k| from + k)
+    };
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'`' => {
+                let n = run_len(b, i, b'`');
+                // The closing run must have exactly the same length.
+                let mut from = i + n;
+                let mut close = None;
+                while let Some(j) = find(from, &b[i..i + n]) {
+                    let m = run_len(b, j, b'`');
+                    if m == n {
+                        close = Some(j);
+                        break;
+                    }
+                    from = j + m;
+                }
+                match close {
+                    Some(j) => {
+                        push_span(spans, offset + i, c.code);
+                        push_span(spans, offset + j + n, None);
+                        i = j + n;
+                    }
+                    None => i += n,
+                }
+            }
+            ch @ (b'*' | b'_') => {
+                let run = run_len(b, i, ch);
+                let n = run.min(2);
+                // "_" inside a word, as in snake_case, is not emphasis.
+                let intraword = |k: usize| b.get(k).is_some_and(u8::is_ascii_alphanumeric);
+                let opens = b.get(i + run).is_some_and(|c| !c.is_ascii_whitespace())
+                    && !(ch == b'_' && i > 0 && intraword(i - 1));
+                let mut close = None;
+                if opens {
+                    let mut from = i + run + 1;
+                    while let Some(j) = find(from, &b[i..i + n]) {
+                        if !b[j - 1].is_ascii_whitespace() && !(ch == b'_' && intraword(j + n)) {
+                            close = Some(j);
+                            break;
+                        }
+                        from = j + 1;
+                    }
+                }
+                match close {
+                    Some(j) => {
+                        push_span(spans, offset + i, c.emphasis);
+                        push_span(spans, offset + j + n, None);
+                        i = j + n;
+                    }
+                    None => i += run,
+                }
+            }
+            b'[' => {
+                let link = find(i + 1, b"](").and_then(|k| Some((k, find(k + 2, b")")?)));
+                match link {
+                    Some((k, end)) => {
+                        // Include the "!" of an image.
+                        let from = if i > 0 && b[i - 1] == b'!' { i - 1 } else { i };
+                        push_span(spans, offset + from, c.link);
+                        push_span(spans, offset + k + 1, c.dim);
+                        push_span(spans, offset + end + 1, None);
+                        i = end + 1;
+                    }
+                    None => i += 1,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
 /// Splits the text at `start..start + len` into colored runs. Ranges are
-/// relative to `start`. Text before the first span gets `default`.
+/// relative to `start`. Text outside any colored span gets `default`.
 fn row_runs(
     spans: &[Span],
     start: usize,
@@ -397,12 +661,12 @@ fn row_runs(
 ) -> Vec<(Range<usize>, Color32)> {
     let end = start + len;
     let mut i = spans.partition_point(|s| s.start <= start);
-    let mut color = if i == 0 { default } else { spans[i - 1].color };
+    let mut color = if i == 0 { None } else { spans[i - 1].color };
     let mut pos = start;
     let mut runs = Vec::new();
     while pos < end {
         let next = spans.get(i).map_or(end, |s| s.start.min(end));
-        runs.push((pos - start..next - start, color));
+        runs.push((pos - start..next - start, color.unwrap_or(default)));
         if next < end {
             color = spans[i].color;
             i += 1;
@@ -1196,7 +1460,16 @@ mod tests {
     fn row_runs_cover_the_row_and_split_at_spans() {
         let a = Color32::RED;
         let b = Color32::BLUE;
-        let spans = [Span { start: 2, color: a }, Span { start: 6, color: b }];
+        let spans = [
+            Span {
+                start: 2,
+                color: Some(a),
+            },
+            Span {
+                start: 6,
+                color: Some(b),
+            },
+        ];
         let fg = Color32::WHITE;
         assert_eq!(
             row_runs(&spans, 0, 8, fg),
@@ -1206,6 +1479,80 @@ mod tests {
         assert_eq!(row_runs(&spans, 4, 3, fg), vec![(0..2, a), (2..3, b)]);
         assert_eq!(row_runs(&spans, 7, 0, fg), vec![]);
         assert_eq!(row_runs(&[], 3, 4, fg), vec![(0..4, fg)]);
+    }
+
+    #[test]
+    fn markdown_colors_block_and_inline_elements() {
+        let theme = CodeTheme::dark(12.0);
+        let tc = |t| theme.format(t).color;
+        let fg = Color32::RED;
+        let text = "# Title\n\
+                    Plain `code` and **bold** and *it* and snake_case_name.\n\
+                    - item [link](http://x)\n\
+                    > quote\n\
+                    ```rust\n\
+                    fn main() {}\n\
+                    ```\n\
+                    ```\n\
+                    raw text\n\
+                    ```\n\
+                    after\n";
+        assert_eq!(
+            highlight_language(Path::new("README.md"), text),
+            Some(MARKDOWN)
+        );
+        let spans = compute_spans(text, MARKDOWN, &theme);
+        let color_at = |needle: &str| {
+            let at = text.find(needle).unwrap();
+            row_runs(&spans, at, 1, fg)[0].1
+        };
+        assert_eq!(color_at("# Title"), tc(TokenType::Keyword));
+        assert_eq!(color_at("Plain"), fg);
+        assert_eq!(color_at("`code`"), tc(TokenType::StringLiteral));
+        assert_eq!(color_at("**bold**"), tc(TokenType::Function));
+        assert_eq!(color_at("*it*"), tc(TokenType::Function));
+        assert_eq!(color_at("snake_case_name"), fg);
+        assert_eq!(color_at("- item"), tc(TokenType::Keyword));
+        assert_eq!(color_at("item"), fg);
+        assert_eq!(color_at("[link]"), tc(TokenType::Literal));
+        assert_eq!(color_at("(http"), tc(TokenType::Comment));
+        assert_eq!(color_at("> quote"), tc(TokenType::Comment));
+        assert_eq!(color_at("```rust"), tc(TokenType::Comment));
+        assert_eq!(color_at("fn main"), tc(TokenType::Keyword));
+        assert_eq!(color_at("raw text"), tc(TokenType::StringLiteral));
+        assert_eq!(color_at("after"), fg);
+        assert!(spans.windows(2).all(|w| w[0].start < w[1].start));
+    }
+
+    #[test]
+    fn markdown_line_helpers() {
+        assert!(is_heading("###### six"));
+        assert!(is_heading("#"));
+        assert!(!is_heading("####### seven"));
+        assert!(!is_heading("#hashtag"));
+        assert!(is_rule("---"));
+        assert!(is_rule("* * *"));
+        assert!(!is_rule("--"));
+        assert_eq!(list_marker_len("- x"), Some(2));
+        assert_eq!(list_marker_len("12. x"), Some(4));
+        assert_eq!(list_marker_len("-x"), None);
+        assert_eq!(opens_fence("~~~~ py"), Some((b'~', 4, "py")));
+        assert_eq!(opens_fence("```a`b"), None);
+        assert!(closes_fence("`````", b'`', 3));
+        assert!(!closes_fence("``", b'`', 3));
+        assert!(!closes_fence("``` x", b'`', 3));
+    }
+
+    #[test]
+    fn markdown_unclosed_fence_runs_to_the_end() {
+        let theme = CodeTheme::dark(12.0);
+        let text = "```rust\nlet x = 1;\n";
+        let spans = compute_spans(text, MARKDOWN, &theme);
+        let at = text.find("let").unwrap();
+        assert_eq!(
+            row_runs(&spans, at, 1, Color32::RED)[0].1,
+            theme.format(TokenType::Keyword).color
+        );
     }
 
     #[test]
