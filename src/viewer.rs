@@ -5,9 +5,14 @@
 //! as text (lossy UTF-8, line numbers, optional soft wrap) or as a hex dump.
 //! Both modes are virtualized with `ScrollArea::show_rows`: only the visible
 //! rows are laid out each frame, using precomputed row start offsets.
+//!
+//! Text in a few known languages gets syntax colors from `egui_extras`'
+//! built-in highlighter. It runs on a background thread once per file and
+//! produces color runs that each visible row slices by byte offset.
 
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -15,6 +20,7 @@ use std::time::Duration;
 use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Key, Modifiers, RichText, TextStyle};
+use egui_extras::syntax_highlighting::{self, CodeTheme};
 
 /// Maximum number of bytes read from a file for viewing.
 pub const MAX_VIEW_BYTES: usize = 8 * 1024 * 1024;
@@ -33,6 +39,9 @@ const NOWRAP_MAX_BYTES: usize = 4096;
 const AUTO_WRAP_CHARS: usize = 2000;
 
 const TAB_WIDTH: usize = 4;
+
+/// Text larger than this (in bytes) is shown without syntax colors.
+const HIGHLIGHT_MAX_BYTES: usize = 1024 * 1024;
 
 /// How the content is rendered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +315,119 @@ fn prepare_text(data: &[u8]) -> (String, Vec<usize>, usize) {
     (text, starts, max)
 }
 
+/// Language name for `egui_extras`' highlighter, picked from the file name or,
+/// failing that, from a `#!` line. `None` means no syntax colors.
+pub fn highlight_language(path: &Path, text: &str) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let by_ext = match ext.as_deref() {
+        Some("c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx") => Some("cpp"),
+        Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx") => Some("js"),
+        Some("json" | "jsonc" | "json5") => Some("json"),
+        Some("py" | "pyi" | "pyw") => Some("py"),
+        Some("rs") => Some("rs"),
+        Some("sh" | "bash" | "zsh") => Some("sh"),
+        Some("sql") => Some("sql"),
+        Some("toml") => Some("toml"),
+        Some("yaml" | "yml") => Some("yaml"),
+        _ => None,
+    };
+    if by_ext.is_some() {
+        return by_ext;
+    }
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some("Cargo.lock") => return Some("toml"),
+        Some(".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | "PKGBUILD") => {
+            return Some("sh");
+        }
+        _ => {}
+    }
+    // "#!/bin/sh", "#!/usr/bin/env python3", "#!/usr/bin/env -S node --flag"
+    let shebang = text.lines().next()?.strip_prefix("#!")?;
+    let prog = shebang
+        .split_whitespace()
+        .map(|w| w.rsplit('/').next().unwrap_or(w))
+        .find(|w| *w != "env" && !w.starts_with('-'))?;
+    match prog {
+        "sh" | "bash" | "zsh" | "dash" => Some("sh"),
+        "node" => Some("js"),
+        p if p.starts_with("python") => Some("py"),
+        _ => None,
+    }
+}
+
+/// Color of the text from `start` up to the next span's `start`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    start: usize,
+    color: Color32,
+}
+
+/// Highlights `text` as `language` and returns its color runs, sorted by
+/// `start`. Uses a private egui context, so calling it from another thread
+/// never locks the UI's context.
+fn compute_spans(text: &str, language: &str, theme: &CodeTheme) -> Vec<Span> {
+    let ctx = egui::Context::default();
+    let job = syntax_highlighting::highlight(&ctx, &egui::Style::default(), theme, text, language);
+    let mut spans: Vec<Span> = Vec::new();
+    for section in &job.sections {
+        let color = section.format.color;
+        // Whitespace is transparent; let it keep the previous run's color so
+        // neighbouring runs of one color merge.
+        if color == Color32::TRANSPARENT || spans.last().is_some_and(|s| s.color == color) {
+            continue;
+        }
+        spans.push(Span {
+            start: section.byte_range.start.into(),
+            color,
+        });
+    }
+    spans
+}
+
+/// Splits the text at `start..start + len` into colored runs. Ranges are
+/// relative to `start`. Text before the first span gets `default`.
+fn row_runs(
+    spans: &[Span],
+    start: usize,
+    len: usize,
+    default: Color32,
+) -> Vec<(Range<usize>, Color32)> {
+    let end = start + len;
+    let mut i = spans.partition_point(|s| s.start <= start);
+    let mut color = if i == 0 { default } else { spans[i - 1].color };
+    let mut pos = start;
+    let mut runs = Vec::new();
+    while pos < end {
+        let next = spans.get(i).map_or(end, |s| s.start.min(end));
+        runs.push((pos - start..next - start, color));
+        if next < end {
+            color = spans[i].color;
+            i += 1;
+        }
+        pos = next;
+    }
+    runs
+}
+
+/// Syntax colors for the text view.
+enum Highlight {
+    /// Not computed yet, or the dark/light theme changed since.
+    Stale,
+    /// No colors for this file: unknown language, binary, or too large.
+    Off,
+    Pending {
+        dark: bool,
+        rx: Receiver<Vec<Span>>,
+    },
+    Ready {
+        dark: bool,
+        spans: Vec<Span>,
+    },
+}
+
 enum State {
     Loading(Receiver<Result<Loaded, String>>),
     Ready(Box<Loaded>),
@@ -330,6 +452,7 @@ pub struct Viewer {
     last_view_height: f32,
     last_content_height: f32,
     reset_scroll: bool,
+    highlight: Highlight,
 }
 
 impl Viewer {
@@ -373,6 +496,7 @@ impl Viewer {
             last_view_height: 0.0,
             last_content_height: 0.0,
             reset_scroll: true,
+            highlight: Highlight::Stale,
         }
     }
 
@@ -389,6 +513,7 @@ impl Viewer {
         self.state = state;
         self.wrap_cols = 0;
         self.reset_scroll = true;
+        self.highlight = Highlight::Stale;
     }
 
     #[allow(dead_code)] // accessor used by tests
@@ -461,6 +586,55 @@ impl Viewer {
             self.text_ready = true;
             self.wrap_cols = 0;
         }
+    }
+
+    /// Starts, polls or restarts syntax highlighting for the text view.
+    fn update_highlight(&mut self, ui: &egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        match &self.highlight {
+            Highlight::Off => return,
+            Highlight::Ready { dark: d, .. } if *d == dark => return,
+            Highlight::Pending { dark: d, rx } if *d == dark => {
+                self.highlight = match rx.try_recv() {
+                    Ok(spans) => Highlight::Ready { dark, spans },
+                    Err(TryRecvError::Disconnected) => Highlight::Off,
+                    Err(TryRecvError::Empty) => {
+                        ui.ctx().request_repaint_after(Duration::from_millis(30));
+                        return;
+                    }
+                };
+                return;
+            }
+            _ => {}
+        }
+        let State::Ready(l) = &self.state else { return };
+        let lang = if l.binary || l.text.len() > HIGHLIGHT_MAX_BYTES {
+            None
+        } else {
+            highlight_language(&self.path, &l.text)
+        };
+        let Some(lang) = lang else {
+            self.highlight = Highlight::Off;
+            return;
+        };
+        let text = l.text.clone();
+        let theme = CodeTheme::from_style(ui.style());
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("viewer-highlight".into())
+            .spawn(move || {
+                let _ = tx.send(compute_spans(&text, lang, &theme));
+            });
+        self.highlight = match spawned {
+            Ok(_) => {
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
+                Highlight::Pending { dark, rx }
+            }
+            Err(e) => {
+                eprintln!("viewer: cannot spawn highlighter thread: {e}");
+                Highlight::Off
+            }
+        };
     }
 
     /// Short status line, e.g. "showing first 8.0 MiB of 2.0 GiB".
@@ -669,6 +843,7 @@ impl Viewer {
     fn show_text(&mut self, ui: &mut egui::Ui, font_id: &FontId, row_h: f32) {
         let fg = ui.visuals().text_color();
         let weak = ui.visuals().weak_text_color();
+        self.update_highlight(ui);
         let State::Ready(l) = &self.state else { return };
         let digits = l.line_starts.len().to_string().len();
         let gutter_chars = digits + 1;
@@ -694,6 +869,10 @@ impl Viewer {
         };
         let text = l.text.as_str();
         let line_starts = l.line_starts.as_slice();
+        let spans: &[Span] = match &self.highlight {
+            Highlight::Ready { spans, .. } => spans,
+            _ => &[],
+        };
 
         let out = area.show_rows(ui, row_h, rows.len(), |ui, range| {
             for r in range {
@@ -711,7 +890,9 @@ impl Viewer {
                 };
                 let mut job = LayoutJob::default();
                 job.append(&gutter, 0.0, fmt(font_id, weak));
-                job.append(s, 0.0, fmt(font_id, fg));
+                for (range, color) in row_runs(spans, start, s.len(), fg) {
+                    job.append(&s[range], 0.0, fmt(font_id, color));
+                }
                 if cut {
                     job.append("…", 0.0, fmt(font_id, weak));
                 }
@@ -979,5 +1160,65 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1.5 KiB");
         assert_eq!(human_size(8 * 1024 * 1024), "8.0 MiB");
+    }
+
+    #[test]
+    fn highlight_language_from_extension_name_and_shebang() {
+        let lang = |name: &str, text: &str| highlight_language(Path::new(name), text);
+        assert_eq!(lang("main.RS", ""), Some("rs"));
+        assert_eq!(lang("a/b/conf.yml", ""), Some("yaml"));
+        assert_eq!(lang("Cargo.lock", ""), Some("toml"));
+        assert_eq!(lang(".bashrc", ""), Some("sh"));
+        assert_eq!(lang("run", "#!/usr/bin/env python3\nprint()"), Some("py"));
+        assert_eq!(lang("run", "#!/bin/bash -e\n"), Some("sh"));
+        assert_eq!(lang("run", "#!/usr/bin/env -S node --x\n"), Some("js"));
+        assert_eq!(lang("notes.txt", "plain"), None);
+        assert_eq!(lang("run", "#!/usr/bin/perl\n"), None);
+    }
+
+    #[test]
+    fn spans_color_keywords_comments_and_strings() {
+        let theme = CodeTheme::dark(12.0);
+        let text = "fn main() { // hi\n    let s = \"x\";\n}\n";
+        let spans = compute_spans(text, "rs", &theme);
+        let color_at = |needle: &str| {
+            let at = text.find(needle).unwrap();
+            row_runs(&spans, at, 1, Color32::RED)[0].1
+        };
+        assert_eq!(color_at("fn"), color_at("let"));
+        assert_ne!(color_at("fn"), color_at("// hi"));
+        assert_ne!(color_at("\"x\""), color_at("fn"));
+        assert_ne!(color_at("\"x\""), color_at("// hi"));
+        assert!(spans.windows(2).all(|w| w[0].start < w[1].start));
+    }
+
+    #[test]
+    fn row_runs_cover_the_row_and_split_at_spans() {
+        let a = Color32::RED;
+        let b = Color32::BLUE;
+        let spans = [Span { start: 2, color: a }, Span { start: 6, color: b }];
+        let fg = Color32::WHITE;
+        assert_eq!(
+            row_runs(&spans, 0, 8, fg),
+            vec![(0..2, fg), (2..6, a), (6..8, b)]
+        );
+        // A row starting inside a span keeps that span's color.
+        assert_eq!(row_runs(&spans, 4, 3, fg), vec![(0..2, a), (2..3, b)]);
+        assert_eq!(row_runs(&spans, 7, 0, fg), vec![]);
+        assert_eq!(row_runs(&[], 3, 4, fg), vec![(0..4, fg)]);
+    }
+
+    #[test]
+    fn highlighting_is_off_for_unknown_and_binary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_file(dir.path(), "notes.txt", b"hello\n");
+        let mut v = Viewer::open_sync(&p, MAX_VIEW_BYTES);
+        egui::__run_test_ui(|ui| v.update_highlight(ui));
+        assert!(matches!(v.highlight, Highlight::Off));
+
+        let p = write_file(dir.path(), "blob.rs", &[0u8, 1, 2, 3, 0, 0, 0xff]);
+        let mut v = Viewer::open_sync(&p, MAX_VIEW_BYTES);
+        egui::__run_test_ui(|ui| v.update_highlight(ui));
+        assert!(matches!(v.highlight, Highlight::Off));
     }
 }

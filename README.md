@@ -21,10 +21,14 @@ Midnight Commander. It is written in Rust with egui.
   palette. Ctrl+F10 opens the theme selector for a live preview.
 - Sorting by type (the default: folders first, then files by name), name,
   extension, size or modification time. Click a header to sort by it, and
-  click it again to reverse the order.
+  click it again to reverse the order. Sorting by modification time (Ctrl+F5
+  or the header) starts with the newest files on top.
 - File type icons from a Nerd Font, with plain Unicode symbols when no Nerd
   Font is installed.
-- A built-in viewer, external editor.
+- A built-in viewer, external editor. The viewer (F3) colors the syntax of
+  C/C++, JavaScript/TypeScript, JSON, Python, Rust, shell, SQL, TOML and YAML
+  files up to 1 MiB. It picks the language from the file extension or the
+  `#!` line.
 - Zip, 7z, RAR, ARJ, tar, tar.gz and tar.bz2 archives open like folders.
   See Archives.
 - Quick view (Shift+F3): the other pane previews the file or folder under the

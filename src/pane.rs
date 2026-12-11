@@ -725,13 +725,14 @@ impl Pane {
         }
     }
 
-    /// Changes the sort. The same mode again flips the direction.
+    /// Changes the sort. The same mode again flips the direction. A new mode
+    /// starts ascending, except modification time, which starts newest first.
     pub fn set_sort(&mut self, mode: SortMode) {
         if self.sort == mode {
             self.sort_desc = !self.sort_desc;
         } else {
             self.sort = mode;
-            self.sort_desc = false;
+            self.sort_desc = mode == SortMode::Modified;
         }
         self.resort();
     }
@@ -1523,6 +1524,17 @@ mod tests {
         assert!(p.sort_desc);
         assert_eq!(names(&p)[0], "..");
         assert_eq!(p.cursor_entry().unwrap().name, "file1.txt");
+    }
+
+    #[test]
+    fn sort_by_modified_starts_newest_first() {
+        let t = setup();
+        let mut p = pane(t.path());
+        p.set_sort(SortMode::Modified);
+        assert_eq!(p.sort, SortMode::Modified);
+        assert!(p.sort_desc);
+        p.set_sort(SortMode::Modified);
+        assert!(!p.sort_desc);
     }
 
     #[test]
