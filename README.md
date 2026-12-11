@@ -9,7 +9,8 @@ Midnight Commander. It is written in Rust with egui.
 
 - Two panes. Tab switches between them. Ctrl+Left or Ctrl+Right shows the
   folder under the cursor in the left or right pane. On ".." or a file it
-  shows the current pane's folder instead.
+  shows the current pane's folder instead. Alt+F1 shows only the active
+  pane, and Tab then switches which pane is shown. Alt+F2 shows both again.
 - Shift+F2 asks for a path and opens it in the active pane. You can type
   or paste it, with or without surrounding quotes. A file path opens its
   folder with the cursor on the file.
@@ -95,6 +96,9 @@ left_path = "~"
 right_path = "~"
 # Pane focused at startup: "left" or "right".
 active_pane = "right"
+# Panes shown at startup: "dual" or "single" (only the focused pane).
+# Alt+F1 and Alt+F2 switch between them for the session.
+pane_layout = "dual"
 
 # Folders in the F2 favourites window. The window's buttons edit this list.
 favourites = []

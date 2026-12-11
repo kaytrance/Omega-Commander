@@ -308,11 +308,11 @@ fn compare_in_group(a: &Entry, b: &Entry, mode: SortMode) -> Ordering {
     }
 }
 
-/// Human-readable size with binary units: `512 B`, `1.5 KiB`, `3.2 GiB`.
+/// Human-readable size with binary units and no space: `512B`, `1.5k`, `3.2G`.
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["k", "M", "G", "T", "P", "E"];
     if bytes < 1024 {
-        return format!("{bytes} B");
+        return format!("{bytes}B");
     }
     let mut value = bytes as f64 / 1024.0;
     let mut unit = 0;
@@ -320,12 +320,12 @@ pub fn format_size(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    // Avoid printing "1024.0 k" when rounding pushes us over the boundary.
+    // Avoid printing "1024.0k" when rounding pushes us over the boundary.
     if value >= 1023.95 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
-    format!("{value:.1} {}", UNITS[unit])
+    format!("{value:.1}{}", UNITS[unit])
 }
 
 /// Formats as `YYYY-MM-DD HH:MM` in **UTC**.
@@ -652,14 +652,14 @@ mod tests {
 
     #[test]
     fn size_formatting() {
-        assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(1023), "1023 B");
-        assert_eq!(format_size(1024), "1.0 k");
-        assert_eq!(format_size(1536), "1.5 k");
-        assert_eq!(format_size(1024 * 1024 - 1), "1.0 M");
-        assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5.0 G");
-        assert_eq!(format_size(u64::MAX), "16.0 E");
+        assert_eq!(format_size(0), "0B");
+        assert_eq!(format_size(512), "512B");
+        assert_eq!(format_size(1023), "1023B");
+        assert_eq!(format_size(1024), "1.0k");
+        assert_eq!(format_size(1536), "1.5k");
+        assert_eq!(format_size(1024 * 1024 - 1), "1.0M");
+        assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5.0G");
+        assert_eq!(format_size(u64::MAX), "16.0E");
     }
 
     #[test]

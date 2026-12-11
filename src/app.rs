@@ -178,6 +178,8 @@ pub struct OmegaApp {
     close_after_op: bool,
     /// Shift+F3: the inactive pane previews the active pane's cursor entry.
     quick_view: Option<QuickView>,
+    /// Alt+F1: only the active pane is shown. Alt+F2 shows both again.
+    single_pane: bool,
     /// Last pattern and "files only" choice of the + / - dialog.
     select_pattern: String,
     select_files_only: bool,
@@ -242,6 +244,7 @@ impl OmegaApp {
             make_pane(&config.right_path, config.right_columns),
         ];
 
+        let single_pane = config.pane_layout == config::PaneLayout::Single;
         let mut app = OmegaApp {
             colors: theme::pane_colors(None, &egui::Visuals::dark()),
             active: config.active_pane.index(),
@@ -265,6 +268,7 @@ impl OmegaApp {
             config_error: None,
             close_after_op: false,
             quick_view: None,
+            single_pane,
             select_pattern: "*".to_string(),
             select_files_only: true,
         };
@@ -891,6 +895,8 @@ impl OmegaApp {
                 });
             }
             Action::Help => self.dialog = Some(Dialog::Help { tab: 0 }),
+            Action::SinglePane => self.single_pane = true,
+            Action::DualPane => self.single_pane = false,
             Action::MarkAll => self.panes[i].mark_all(),
             Action::UnmarkAll => self.panes[i].unmark_all(),
             Action::InvertMarks => self.panes[i].invert_marks(),
@@ -1116,7 +1122,8 @@ impl OmegaApp {
                     egui::pos2(row.left() + (n - 1) as f32 * (w + spacing), row.top()),
                     vec2(w, h),
                 );
-                let btn = egui::Button::new(job).truncate();
+                // No fill or outline until hovered, so the bar shows the strip behind it.
+                let btn = egui::Button::new(job).truncate().frame_when_inactive(false);
                 let on = enabled && binding.is_some();
                 // A child UI placed in the already allocated row: it takes no
                 // space in the parent, so the bar stays one row high.
@@ -1156,6 +1163,21 @@ impl OmegaApp {
             q.set_target(ui.ctx(), self.panes[active].cursor_entry());
         }
         let quick_view = &mut self.quick_view;
+        // Quick view needs the second column, so it shows both panes even
+        // in single-pane mode.
+        let single = self.single_pane && preview_side.is_none();
+        if single {
+            let pane = &mut self.panes[active];
+            let id = if active == 0 { "left" } else { "right" };
+            let out = pane.show(ui, id, true, &colors, nerd);
+            if out.settings_changed {
+                self.persist_pane_settings(active);
+            }
+            if out.activate {
+                self.cmd_enter();
+            }
+            return;
+        }
         ui.columns(2, |cols| {
             for (i, (col, pane)) in cols.iter_mut().zip(self.panes.iter_mut()).enumerate() {
                 if Some(i) == preview_side
@@ -1553,8 +1575,36 @@ impl OmegaApp {
                 let config_path = self.config_path.display().to_string();
                 // One height for every tab, so the window does not jump.
                 let body_h = (ctx.content_rect().height() - 200.0).clamp(160.0, 440.0);
+                // One width for every tab too, taken from the window, so
+                // switching tabs does not resize the window sideways.
+                let win_w = ctx.content_rect().width();
+                let width = (win_w * 0.7)
+                    .clamp(480.0, 1000.0)
+                    .min(win_w - 48.0)
+                    .max(240.0);
                 let resp = modal.show(ctx, |ui| {
-                    ui.set_width(640.0);
+                    ui.set_width(width);
+                    // The keys column is as wide as the widest keys on any
+                    // tab; descriptions wrap in what is left.
+                    let keys_w = HELP_TABS
+                        .iter()
+                        .flat_map(|(_, sections)| sections.iter())
+                        .flat_map(|(_, rows)| rows.iter())
+                        .map(|(keys, _)| {
+                            egui::WidgetText::from(*keys)
+                                .into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    TextStyle::Body,
+                                )
+                                .size()
+                                .x
+                        })
+                        .fold(0.0_f32, f32::max);
+                    let gap = 16.0;
+                    let what_w =
+                        (width - keys_w - gap - ui.spacing().scroll.bar_width - 8.0).max(80.0);
                     ui.horizontal(|ui| {
                         ui.heading("OmegaCommander help");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1587,12 +1637,19 @@ impl OmegaApp {
                                 ui.label(RichText::new(*section).strong());
                                 egui::Grid::new(("help", *section))
                                     .num_columns(2)
-                                    .spacing(vec2(16.0, 2.0))
+                                    .spacing(vec2(gap, 2.0))
+                                    .min_col_width(keys_w)
+                                    .max_col_width(what_w)
                                     .striped(true)
                                     .show(ui, |ui| {
                                         for (keys, what) in *rows {
-                                            ui.label(RichText::new(*keys).color(accent));
-                                            ui.label(*what);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(*keys).color(accent),
+                                                )
+                                                .extend(),
+                                            );
+                                            ui.add(egui::Label::new(*what).wrap());
                                             ui.end_row();
                                         }
                                     });
@@ -2102,6 +2159,10 @@ enum Action {
     MarkAndSize,
     Favourites,
     Help,
+    /// Alt+F1: show only the active pane.
+    SinglePane,
+    /// Alt+F2: show both panes.
+    DualPane,
     MarkAll,
     UnmarkAll,
     InvertMarks,
@@ -2188,11 +2249,6 @@ impl eframe::App for OmegaApp {
             }
         } else {
             let mut action = None;
-            egui::Panel::bottom("fkeys").show(ui, |ui| {
-                ui.add_space(2.0);
-                action = self.function_bar(ui);
-                ui.add_space(2.0);
-            });
             if let Some(s) = &self.status
                 && s.at.elapsed() > STATUS_TIMEOUT
             {
@@ -2205,7 +2261,21 @@ impl eframe::App for OmegaApp {
                 });
             }
             egui::CentralPanel::default().show(ui, |ui| {
-                self.panes_ui(ui);
+                // The F-key row sits right under the panes' footers, on the
+                // same background, so the two read as one two-row strip.
+                let bar_h = ui.text_style_height(&TextStyle::Button) + 12.0;
+                let full = ui.available_rect_before_wrap();
+                let split = (full.bottom() - bar_h).max(full.top());
+                let panes = egui::Rect::from_min_max(full.min, egui::pos2(full.right(), split));
+                let bar = egui::Rect::from_min_max(egui::pos2(full.left(), split), full.max);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(panes), |ui| {
+                    self.panes_ui(ui);
+                });
+                ui.painter().rect_filled(bar, 0.0, self.colors.header_bg);
+                let inner = bar.shrink2(vec2(0.0, 2.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    action = self.function_bar(ui);
+                });
             });
             if let Some(a) = action {
                 self.run_action(&ctx, a);
@@ -2243,7 +2313,12 @@ const HELP_TABS: &[(&str, &[HelpSection])] = &[
             (
                 "Navigation",
                 &[
-                    ("Tab", "Switch pane"),
+                    (
+                        "Tab",
+                        "Switch pane; with one pane shown, show the other one",
+                    ),
+                    ("Alt+F1", "Show only the active pane"),
+                    ("Alt+F2", "Show both panes"),
                     ("Up / Down", "Move the cursor"),
                     ("PgUp / PgDn", "Move a page"),
                     ("Home / End", "Go to the first / last entry"),
@@ -2547,6 +2622,8 @@ fn fkey_binding(mods: Modifiers, n: usize) -> Option<(&'static str, Action)> {
         (0, 8) => ("Delete", Action::Delete),
         (0, 10) => ("Quit", Action::Quit),
         // Alt.
+        (1, 1) => ("Single", Action::SinglePane),
+        (1, 2) => ("Dual", Action::DualPane),
         (1, 5) => ("Pack", Action::Pack),
         (1, 7) => ("Find", Action::Find),
         // Shift.
@@ -3026,6 +3103,24 @@ mod tests {
     }
 
     #[test]
+    fn help_window_keeps_its_width_across_tabs() {
+        let mut h = Harness::new();
+        h.press(Key::F1);
+        let width = |h: &Harness| {
+            h.ctx
+                .memory(|m| m.area_rect(Id::unique("omega_dialog")))
+                .expect("help window is open")
+                .width()
+        };
+        let first = width(&h);
+        for _ in 1..HELP_TABS.len() {
+            h.press(Key::ArrowRight);
+            let w = width(&h);
+            assert!((w - first).abs() < 0.5, "tab width {w}, first tab {first}");
+        }
+    }
+
+    #[test]
     fn ui_ctrl_arrows_open_folder_in_other_pane() {
         let mut h = Harness::new();
         let ctrl = Modifiers {
@@ -3319,6 +3414,20 @@ mod tests {
         h.press(Key::Enter);
         assert!(h.app.dialog.is_none());
         assert_eq!(h.app.panes[h.app.active].path, target);
+    }
+
+    #[test]
+    fn ui_alt_f1_and_alt_f2_switch_pane_layout() {
+        let mut h = Harness::new();
+        assert!(!h.app.single_pane);
+        h.press_mod(Key::F1, Modifiers::ALT);
+        assert!(h.app.single_pane);
+        let active = h.app.active;
+        // Tab still switches panes, which brings the other one into view.
+        h.press(Key::Tab);
+        assert_eq!(h.app.active, 1 - active);
+        h.press_mod(Key::F2, Modifiers::ALT);
+        assert!(!h.app.single_pane);
     }
 
     #[test]

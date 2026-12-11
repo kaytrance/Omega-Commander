@@ -64,6 +64,8 @@ pub struct Config {
     pub confirm_overwrite: bool,
     /// Pane that has focus at startup.
     pub active_pane: PaneSide,
+    /// Start with both panes or only the focused one.
+    pub pane_layout: PaneLayout,
     /// Folders listed in the F2 favourites window.
     pub favourites: Vec<String>,
     /// Programs that Enter uses for files, keyed by extension without the
@@ -77,6 +79,16 @@ pub enum PaneSide {
     Left,
     #[default]
     Right,
+}
+
+/// How many panes the window shows. Alt+F1 and Alt+F2 switch it for the
+/// session.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneLayout {
+    #[default]
+    Dual,
+    Single,
 }
 
 impl PaneSide {
@@ -111,6 +123,7 @@ impl Default for Config {
             confirm_delete: true,
             confirm_overwrite: true,
             active_pane: PaneSide::Right,
+            pane_layout: PaneLayout::Dual,
             favourites: Vec::new(),
             open_with: BTreeMap::new(),
         }
@@ -376,6 +389,7 @@ mod tests {
             confirm_delete: false,
             confirm_overwrite: false,
             active_pane: PaneSide::Left,
+            pane_layout: PaneLayout::Single,
             favourites: vec!["~/a".into(), "/b c".into()],
             ..Config::default()
         };

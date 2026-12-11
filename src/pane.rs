@@ -864,85 +864,21 @@ impl Pane {
     ) -> PaneOutput {
         let mut out = PaneOutput::default();
         let full = ui.max_rect();
-        let border = if active {
-            Stroke::new(1.5, colors.cursor_bg)
-        } else {
-            ui.visuals().widgets.noninteractive.bg_stroke
-        };
-
         // Background click anywhere in the pane activates it.
         let bg = ui.interact(full, ui.scope_id().with((id, "bg")), Sense::click());
         if bg.clicked() || bg.secondary_clicked() {
             out.clicked = true;
         }
 
-        self.path_bar(ui, id, active, colors, &mut out);
         self.header(ui, id, colors, &mut out);
 
-        let status_h = status_line_height(ui);
-        // The item spacing between the rows and the status line counts too,
-        // or the status line pokes out past the pane's bottom border.
-        let rows_h = (ui.available_height() - status_h - ui.spacing().item_spacing.y).max(0.0);
+        let footer_h = footer_height(ui);
+        // The item spacing between the rows and the footer counts too, or
+        // the footer pokes out past the pane's bottom edge.
+        let rows_h = (ui.available_height() - footer_h - ui.spacing().item_spacing.y).max(0.0);
         self.rows(ui, id, active, colors, nerd, rows_h, &mut out);
-        self.status_line(ui, colors);
-
-        ui.painter()
-            .rect_stroke(full, 2.0, border, StrokeKind::Inside);
+        self.footer(ui, id, colors, &mut out);
         out
-    }
-
-    fn path_bar(
-        &mut self,
-        ui: &mut Ui,
-        id: &str,
-        active: bool,
-        colors: &PaneColors,
-        out: &mut PaneOutput,
-    ) {
-        let h = ui.text_style_height(&TextStyle::Body) + 8.0;
-        let w = ui.available_width();
-        if let Some(text) = self.path_edit.as_mut() {
-            let edit_id = ui.scope_id().with((id, "path_edit"));
-            let resp = ui.add_sized(
-                [w, h],
-                egui::TextEdit::singleline(text)
-                    .id(edit_id)
-                    .font(TextStyle::Monospace),
-            );
-            if self.path_edit_focus {
-                resp.request_focus();
-                self.path_edit_focus = false;
-            }
-            if resp.lost_focus() {
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let typed = self.path_edit.take().unwrap_or_default();
-                if enter {
-                    let _ = self.go_to_typed_path(&typed);
-                }
-            }
-            return;
-        }
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-        let (fill, fg) = if active {
-            (colors.cursor_bg, colors.cursor_fg)
-        } else {
-            (colors.header_bg, colors.header)
-        };
-        ui.painter().rect_filled(rect, 2.0, fill);
-        let font = TextStyle::Body.resolve(ui.style());
-        let text = tilde_path(&self.path);
-        let galley = elided(ui, &text, font, fg, rect.width() - 12.0);
-        ui.painter().galley(
-            pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0),
-            galley,
-            fg,
-        );
-        let resp = resp.on_hover_text("Click to type a path");
-        if resp.clicked() {
-            out.clicked = true;
-            self.path_edit = Some(tilde_path(&self.path));
-            self.path_edit_focus = true;
-        }
     }
 
     /// Navigates to a typed path. A file path opens its directory with the
@@ -1324,36 +1260,91 @@ impl Pane {
         }
     }
 
-    fn status_line(&self, ui: &mut Ui, colors: &PaneColors) {
-        let h = status_line_height(ui);
+    /// Bottom line: the current path on the left (click to type a path),
+    /// the status text or last error on the right.
+    fn footer(&mut self, ui: &mut Ui, id: &str, colors: &PaneColors, out: &mut PaneOutput) {
+        let h = footer_height(ui);
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        // Stay inside the pane border (drawn inside the pane's rect).
-        let inner = Rect::from_min_max(
-            pos2(rect.left() + 2.0, rect.top()),
-            pos2(rect.right() - 2.0, rect.bottom() - 2.0),
-        );
-        let painter = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
-        painter.rect_filled(inner, 0.0, colors.header_bg);
-        let font = TextStyle::Small.resolve(ui.style());
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        painter.rect_filled(rect, 0.0, colors.header_bg);
+
         let (text, color) = match &self.error {
             Some(e) => (e.clone(), ui.visuals().error_fg_color),
             None => (self.status_text(), colors.header),
         };
-        let galley = elided(ui, &text, font, color, inner.width() - 10.0);
+        let font = TextStyle::Small.resolve(ui.style());
+        let status = elided(ui, &text, font, color, rect.width() * 0.6 - 12.0);
+        let status_w = status.size().x;
         painter.galley(
-            pos2(inner.left() + 4.0, inner.center().y - galley.size().y / 2.0),
-            galley,
+            pos2(
+                rect.right() - 6.0 - status_w,
+                rect.center().y - status.size().y / 2.0,
+            ),
+            status,
             color,
         );
+
+        let path_rect = Rect::from_min_max(
+            rect.min,
+            pos2(
+                (rect.right() - status_w - 18.0).max(rect.left()),
+                rect.bottom(),
+            ),
+        );
+        if let Some(text) = self.path_edit.as_mut() {
+            let edit_id = ui.scope_id().with((id, "path_edit"));
+            let resp = ui.put(
+                path_rect,
+                egui::TextEdit::singleline(text)
+                    .id(edit_id)
+                    .font(TextStyle::Monospace),
+            );
+            if self.path_edit_focus {
+                resp.request_focus();
+                self.path_edit_focus = false;
+            }
+            if resp.lost_focus() {
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let typed = self.path_edit.take().unwrap_or_default();
+                if enter {
+                    let _ = self.go_to_typed_path(&typed);
+                }
+            }
+            return;
+        }
+        let fg = colors.header;
+        let font = TextStyle::Body.resolve(ui.style());
+        let path = elided(
+            ui,
+            &tilde_path(&self.path),
+            font,
+            fg,
+            path_rect.width() - 12.0,
+        );
+        painter.galley(
+            pos2(
+                path_rect.left() + 6.0,
+                path_rect.center().y - path.size().y / 2.0,
+            ),
+            path,
+            fg,
+        );
+        let resp = ui
+            .interact(path_rect, ui.scope_id().with((id, "path")), Sense::click())
+            .on_hover_text("Click to type a path");
+        if resp.clicked() {
+            out.clicked = true;
+            self.path_edit = Some(tilde_path(&self.path));
+            self.path_edit_focus = true;
+        }
     }
 }
 
 /// Text color for an entry by kind.
-/// Height of a pane's status line: small text plus padding, including the
-/// 2 px kept clear of the pane's bottom border.
-fn status_line_height(ui: &Ui) -> f32 {
-    ui.text_style_height(&TextStyle::Small) + 6.0
+/// Height of a pane's footer: body text plus padding.
+fn footer_height(ui: &Ui) -> f32 {
+    ui.text_style_height(&TextStyle::Body) + 8.0
 }
 
 fn entry_color(e: &Entry, c: &PaneColors) -> Color32 {
