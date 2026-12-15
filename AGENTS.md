@@ -23,4 +23,11 @@ Keep `#[test]` cases in the owning module’s `#[cfg(test)] mod tests` block. Na
 
 ## Commit & Pull Request Guidelines
 
-Git history contains a single commit, `init`. Use short, action-oriented commit subjects. In pull requests, summarize the behavior change, list verification steps, link related issues when available, and attach screenshots for visible changes. Update `README.md` when shortcuts, configuration, or setup instructions change.
+Follow Conventional Commits when creating commits or drafting commit messages. Use `type: description` or `type(scope): description` with a short, action-oriented description. Choose the type that best describes the change. Common types include the following.
+
+- `docs` for documentation changes
+- `fix` for bug fixes
+- `feat` for new features
+- `chore` for routine maintenance
+
+In pull requests, summarize the behavior change, list verification steps, link related issues when available, and attach screenshots for visible changes. Update `README.md` when shortcuts, configuration, or setup instructions change.

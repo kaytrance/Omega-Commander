@@ -44,6 +44,102 @@ Midnight Commander. It is written in Rust with egui.
   a progress dialog and a Cancel button. The window keeps responding while
   they run.
 
+## Installing
+
+The quickest way on any system is `cargo install`. Prebuilt packages
+exist for x86_64 Linux only.
+
+### From crates.io
+
+This works on Linux, macOS and Windows. It needs a current stable Rust
+toolchain from [rustup](https://rustup.rs).
+
+```sh
+cargo install --locked omegacommander
+```
+
+Cargo puts the binary in `~/.cargo/bin`. On Linux, install the X11 and
+Wayland headers first. On Debian and Ubuntu:
+
+```sh
+sudo apt install build-essential libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+```
+
+### Linux packages
+
+Download the file for your distribution from the
+[latest release](https://github.com/kaytrance/Omega-Commander/releases/latest),
+then install it from the download folder. Replace `VERSION` with the
+release number, such as `0.7.1`.
+
+Debian and Ubuntu:
+
+```sh
+sudo apt install ./omegacommander_VERSION-1_amd64.deb
+```
+
+Fedora:
+
+```sh
+sudo dnf install ./omegacommander-VERSION-1.x86_64.rpm
+```
+
+openSUSE:
+
+```sh
+sudo zypper install ./omegacommander-VERSION-1.x86_64.rpm
+```
+
+Arch Linux and derivatives:
+
+```sh
+sudo pacman -U ./omegacommander-VERSION-1-x86_64.pkg.tar.zst
+```
+
+Each package puts `omegacommander` in `/usr/bin` and adds a menu entry.
+
+### Other Linux distributions
+
+`omegacommander-VERSION-x86_64-linux-gnu.tar.gz` holds the binary and a
+`.desktop` file. It runs on distributions with glibc 2.35 or later, which
+means Ubuntu 22.04, Debian 12, Fedora 36 or newer.
+
+```sh
+tar xzf omegacommander-VERSION-x86_64-linux-gnu.tar.gz
+cd omegacommander-VERSION-x86_64-linux-gnu
+install -Dm755 omegacommander ~/.local/bin/omegacommander
+install -Dm644 omegacommander.desktop ~/.local/share/applications/omegacommander.desktop
+```
+
+Make sure `~/.local/bin` is in your `PATH`.
+
+### Checking the download
+
+Every release has a `SHA256SUMS` file. Put it next to the downloaded
+package and run:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+### From source
+
+```sh
+git clone https://github.com/kaytrance/Omega-Commander.git
+cd Omega-Commander
+cargo build --release --locked
+./target/release/omegacommander
+```
+
+On Arch, `makepkg -si` in `packaging/aur` builds and installs a package
+from the release tag named by `pkgver` in its `PKGBUILD`.
+
+### Icons
+
+File type icons need a Nerd Font, such as JetBrainsMono Nerd Font
+(`ttf-jetbrains-mono-nerd` on Arch). Without one, the app shows plain
+Unicode symbols. Set `font_path` in the config if the font is not found.
+
 ## Keys
 
 The bar at the bottom shows F1 to F10. Holding Alt, Shift or Ctrl relabels
@@ -198,66 +294,3 @@ color0 = "#21222c"
 # ... color1 to color14, all required
 color15 = "#ffffff"
 ```
-
-## Building
-
-You need Rust 1.96 or newer.
-
-```sh
-cargo build --release --locked
-./target/release/omegacommander
-cargo test --locked
-```
-
-### Arch Linux
-
-On x86_64, run `makepkg -s` in `packaging/aur` with `base-devel` installed
-to build the package. Install it with `pacman` using the resulting filename.
-
-```sh
-sudo pacman -U ./omegacommander-VERSION-RELEASE-x86_64.pkg.tar.zst
-```
-
-## Installing a release
-
-Each GitHub release has x86_64 Linux builds:
-
-- `omegacommander_VERSION-1_amd64.deb` for Debian and Ubuntu:
-  `sudo apt install ./omegacommander_VERSION-1_amd64.deb`
-- `omegacommander-VERSION-1.x86_64.rpm` for Fedora and openSUSE. Install the
-  local file with `dnf install` on Fedora or `zypper install` on openSUSE.
-- `omegacommander-VERSION-1-x86_64.pkg.tar.zst` for Arch:
-  `sudo pacman -U ./omegacommander-VERSION-1-x86_64.pkg.tar.zst`
-- `omegacommander-VERSION-x86_64-linux-gnu.tar.gz` with the binary and a
-  `.desktop` file, for distributions with glibc 2.35 or later
-
-`SHA256SUMS` lists the checksum of each file.
-
-Once the crate is published, `cargo install --locked omegacommander` builds
-it from crates.io.
-
-## Releasing
-
-1. Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`,
-   and commit both.
-2. Tag the commit and push `main` and the tag together:
-
-   ```sh
-   git tag -a v0.7.1 -m 'Release v0.7.1'
-   git push --atomic origin main v0.7.1
-   ```
-
-`.github/workflows/release.yml` checks that the tag matches `Cargo.toml`,
-runs the tests and builds the four packages. It then publishes a release with
-the commits since the previous tag as its notes.
-
-For optional crates.io publishing, sign in with GitHub and create a token
-scoped to `omegacommander`. Enable `publish-new` for the first publish and
-`publish-update` for subsequent releases. [crates.io API Tokens](https://crates.io/settings/tokens)
-
-Save the token as the `CARGO_REGISTRY_TOKEN` repository secret under
-Settings → Secrets and variables → Actions on GitHub.
-
-`packaging/am/omegacommander` is the install script for
-[AM](https://github.com/ivan-hc/AM). AM reads the latest GitHub release
-itself, so a new release reaches AM users without any change to that script.
