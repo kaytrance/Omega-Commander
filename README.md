@@ -146,6 +146,12 @@ ui_theme = "wal"
 # Optional override for the wal palette file.
 # wal_colors_path = "~/.cache/wal/colors.json"
 
+# Comma-separated folders that open sorted by modification time, newest first.
+# Manual sorting in these folders lasts until you leave.
+[sorting_defaults]
+by_date_desc = ""
+# by_date_desc = "~/Downloads, ~/Pictures/Screenshots"
+
 # Programs that Enter uses, by file extension. A key can list several
 # extensions separated by commas. The file path replaces %f, or is appended
 # when the command has no %f. Files without a rule open with the desktop's

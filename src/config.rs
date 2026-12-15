@@ -71,6 +71,31 @@ pub struct Config {
     /// Programs that Enter uses for files, keyed by extension without the
     /// dot. A key can list several extensions separated by commas.
     pub open_with: BTreeMap<String, String>,
+    /// Sorts that some folders open with instead of `sort`.
+    pub sorting_defaults: SortingDefaults,
+}
+
+/// Per-folder sort defaults, written as comma-separated folder lists.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct SortingDefaults {
+    /// Folders that open sorted by modification time, newest first.
+    pub by_date_desc: String,
+}
+
+impl SortingDefaults {
+    /// The folders of `by_date_desc`, with `~` expanded.
+    pub fn by_date_desc_dirs(&self) -> Vec<PathBuf> {
+        split_folders(&self.by_date_desc)
+    }
+}
+
+fn split_folders(list: &str) -> Vec<PathBuf> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_tilde)
+        .collect()
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -126,6 +151,7 @@ impl Default for Config {
             pane_layout: PaneLayout::Dual,
             favourites: Vec::new(),
             open_with: BTreeMap::new(),
+            sorting_defaults: SortingDefaults::default(),
         }
     }
 }
@@ -364,6 +390,22 @@ mod tests {
     }
 
     #[test]
+    fn sorting_defaults_parse_folder_list() {
+        let c: Config =
+            toml::from_str("[sorting_defaults]\nby_date_desc = \"/a, /b/ ,,\"\n").unwrap();
+        assert_eq!(
+            c.sorting_defaults.by_date_desc_dirs(),
+            vec![PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        assert!(
+            Config::default()
+                .sorting_defaults
+                .by_date_desc_dirs()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn round_trip() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("nested/sub/config.toml");
@@ -391,6 +433,9 @@ mod tests {
             active_pane: PaneSide::Left,
             pane_layout: PaneLayout::Single,
             favourites: vec!["~/a".into(), "/b c".into()],
+            sorting_defaults: SortingDefaults {
+                by_date_desc: "~/Downloads, /tmp".into(),
+            },
             ..Config::default()
         };
         c.save_to(&path).unwrap();

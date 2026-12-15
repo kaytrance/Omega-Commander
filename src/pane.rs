@@ -85,8 +85,15 @@ pub struct Pane {
     /// Marked entries (Insert/Space), by path.
     pub marked: HashSet<PathBuf>,
     pub columns: Columns,
+    /// The sort in effect for the current folder.
     pub sort: SortMode,
     pub sort_desc: bool,
+    /// The sort for folders without a default of their own. Changing the
+    /// sort in such a folder changes this too.
+    base_sort: SortMode,
+    base_sort_desc: bool,
+    /// Folders that open sorted by modification time, newest first.
+    date_desc_dirs: Vec<PathBuf>,
     pub show_hidden: bool,
     /// Last listing error, shown in the status line.
     pub error: Option<String>,
@@ -135,6 +142,9 @@ impl Pane {
             columns,
             sort,
             sort_desc,
+            base_sort: sort,
+            base_sort_desc: sort_desc,
+            date_desc_dirs: Vec::new(),
             show_hidden,
             error: None,
             history: Vec::new(),
@@ -176,6 +186,19 @@ impl Pane {
     /// returns Ok at once and changes the listing when the index arrives
     /// (see [`Pane::poll_archive`]).
     fn load(&mut self, dir: &Path, select: Option<&str>) -> Result<(), String> {
+        if dir == self.path {
+            return self.load_listing(dir, select);
+        }
+        let kept = (self.sort, self.sort_desc);
+        self.use_folder_sort(dir);
+        let loaded = self.load_listing(dir, select);
+        if loaded.is_err() {
+            (self.sort, self.sort_desc) = kept;
+        }
+        loaded
+    }
+
+    fn load_listing(&mut self, dir: &Path, select: Option<&str>) -> Result<(), String> {
         if !dir.is_dir()
             && let Some((file, inner)) = archive::split(dir)
         {
@@ -734,6 +757,43 @@ impl Pane {
             self.sort = mode;
             self.sort_desc = mode == SortMode::Modified;
         }
+        self.sort_changed();
+    }
+
+    /// Sets the folders that open sorted newest first, and applies the
+    /// right sort to the current folder.
+    pub fn set_date_desc_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.date_desc_dirs = dirs;
+        let path = self.path.clone();
+        self.use_folder_sort(&path);
+        self.resort();
+    }
+
+    /// The sort to save in the config: the one used outside folders with a
+    /// default of their own.
+    pub fn base_sort(&self) -> (SortMode, bool) {
+        (self.base_sort, self.base_sort_desc)
+    }
+
+    fn has_folder_sort(&self, dir: &Path) -> bool {
+        self.date_desc_dirs.iter().any(|d| d == dir)
+    }
+
+    /// Picks the sort for `dir`: its folder default, or the base sort.
+    fn use_folder_sort(&mut self, dir: &Path) {
+        (self.sort, self.sort_desc) = if self.has_folder_sort(dir) {
+            (SortMode::Modified, true)
+        } else {
+            (self.base_sort, self.base_sort_desc)
+        };
+    }
+
+    /// Re-sorts after the user changed the sort. Outside folders with a
+    /// default of their own the change also becomes the base sort.
+    fn sort_changed(&mut self) {
+        if !self.has_folder_sort(&self.path) {
+            (self.base_sort, self.base_sort_desc) = (self.sort, self.sort_desc);
+        }
         self.resort();
     }
 
@@ -1037,14 +1097,14 @@ impl Pane {
                 for mode in SortMode::ALL {
                     if ui.radio(self.sort == mode, mode.label()).clicked() {
                         self.sort = mode;
-                        self.resort();
+                        self.sort_changed();
                         out.settings_changed = true;
                     }
                 }
                 let mut desc = self.sort_desc;
                 if ui.checkbox(&mut desc, "Descending").changed() {
                     self.sort_desc = desc;
-                    self.resort();
+                    self.sort_changed();
                     out.settings_changed = true;
                 }
                 ui.separator();
@@ -1535,6 +1595,34 @@ mod tests {
         assert!(p.sort_desc);
         p.set_sort(SortMode::Modified);
         assert!(!p.sort_desc);
+    }
+
+    #[test]
+    fn date_desc_folders_open_newest_first() {
+        let t = setup();
+        let mut p = pane(t.path());
+        p.set_date_desc_dirs(vec![t.path().join("dir_a")]);
+        assert_eq!(p.sort, SortMode::Type);
+
+        p.navigate(&t.path().join("dir_a"), None).unwrap();
+        assert_eq!((p.sort, p.sort_desc), (SortMode::Modified, true));
+        // A change inside the folder lasts for the visit only.
+        p.set_sort(SortMode::Size);
+        assert_eq!(p.base_sort(), (SortMode::Type, false));
+
+        p.navigate(&t.path().join("dir_b"), None).unwrap();
+        assert_eq!((p.sort, p.sort_desc), (SortMode::Type, false));
+        p.set_sort(SortMode::Extension);
+        assert_eq!(p.base_sort(), (SortMode::Extension, false));
+
+        p.back().unwrap();
+        assert_eq!(p.path, t.path().join("dir_a"));
+        assert_eq!((p.sort, p.sort_desc), (SortMode::Modified, true));
+        assert!(p.navigate(&t.path().join("missing"), None).is_err());
+        assert_eq!((p.sort, p.sort_desc), (SortMode::Modified, true));
+
+        p.set_date_desc_dirs(vec![t.path().to_path_buf()]);
+        assert_eq!(p.sort, SortMode::Extension);
     }
 
     #[test]

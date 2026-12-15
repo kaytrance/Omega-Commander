@@ -230,14 +230,17 @@ impl OmegaApp {
             .filter(|s| !s.trim().is_empty())
             .map(config::expand_tilde);
 
+        let date_desc_dirs = config.sorting_defaults.by_date_desc_dirs();
         let make_pane = |path: &str, cols| {
-            Pane::new(
+            let mut pane = Pane::new(
                 config::resolve_start_path(path),
                 cols,
                 config.sort,
                 config.sort_descending,
                 config.show_hidden,
-            )
+            );
+            pane.set_date_desc_dirs(date_desc_dirs.clone());
+            pane
         };
         let panes = [
             make_pane(&config.left_path, config.left_columns),
@@ -392,9 +395,7 @@ impl OmegaApp {
     /// Copies pane settings into the config and saves it. The start paths
     /// and `show_hidden` (the startup default) are never touched.
     fn persist_pane_settings(&mut self, from: usize) {
-        let p = &self.panes[from];
-        self.config.sort = p.sort;
-        self.config.sort_descending = p.sort_desc;
+        (self.config.sort, self.config.sort_descending) = self.panes[from].base_sort();
         self.config.left_columns = self.panes[0].columns;
         self.config.right_columns = self.panes[1].columns;
         self.save_config();
