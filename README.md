@@ -217,3 +217,47 @@ to build the package. Install it with `pacman` using the resulting filename.
 ```sh
 sudo pacman -U ./omegacommander-VERSION-RELEASE-x86_64.pkg.tar.zst
 ```
+
+## Installing a release
+
+Each GitHub release has x86_64 Linux builds:
+
+- `omegacommander_VERSION-1_amd64.deb` for Debian and Ubuntu:
+  `sudo apt install ./omegacommander_VERSION-1_amd64.deb`
+- `omegacommander-VERSION-1.x86_64.rpm` for Fedora and openSUSE. Install the
+  local file with `dnf install` on Fedora or `zypper install` on openSUSE.
+- `omegacommander-VERSION-1-x86_64.pkg.tar.zst` for Arch:
+  `sudo pacman -U ./omegacommander-VERSION-1-x86_64.pkg.tar.zst`
+- `omegacommander-VERSION-x86_64-linux-gnu.tar.gz` with the binary and a
+  `.desktop` file, for distributions with glibc 2.35 or later
+
+`SHA256SUMS` lists the checksum of each file.
+
+Once the crate is published, `cargo install --locked omegacommander` builds
+it from crates.io.
+
+## Releasing
+
+1. Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`,
+   and commit both.
+2. Tag the commit and push `main` and the tag together:
+
+   ```sh
+   git tag -a v0.7.1 -m 'Release v0.7.1'
+   git push --atomic origin main v0.7.1
+   ```
+
+`.github/workflows/release.yml` checks that the tag matches `Cargo.toml`,
+runs the tests and builds the four packages. It then publishes a release with
+the commits since the previous tag as its notes.
+
+For optional crates.io publishing, sign in with GitHub and create a token
+scoped to `omegacommander`. Enable `publish-new` for the first publish and
+`publish-update` for subsequent releases. [crates.io API Tokens](https://crates.io/settings/tokens)
+
+Save the token as the `CARGO_REGISTRY_TOKEN` repository secret under
+Settings → Secrets and variables → Actions on GitHub.
+
+`packaging/am/omegacommander` is the install script for
+[AM](https://github.com/ivan-hc/AM). AM reads the latest GitHub release
+itself, so a new release reaches AM users without any change to that script.

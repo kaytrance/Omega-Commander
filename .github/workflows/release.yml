@@ -1,0 +1,173 @@
+name: Release
+
+# Push a tag such as v0.8.0 whose version matches Cargo.toml to build the
+# packages, publish a GitHub release and, if the token is set, publish the
+# crate to crates.io.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET_NAME: x86_64-linux-gnu
+
+jobs:
+  build:
+    name: Build tarball, .deb and .rpm
+    # The oldest supported runner keeps the glibc requirement low.
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches Cargo.toml
+        id: version
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: Test
+        run: cargo test --locked --release
+
+      - name: Build
+        run: |
+          cargo build --locked --release
+          strip target/release/omegacommander
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir dist
+          name="omegacommander-$VERSION-$TARGET_NAME"
+          mkdir "$name"
+          cp target/release/omegacommander packaging/aur/omegacommander.desktop LICENSE README.md "$name/"
+          tar czf "dist/$name.tar.gz" "$name"
+          cargo deb --no-build --no-strip --output dist/
+          cargo generate-rpm --output dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-linux
+          path: dist/*
+          if-no-files-found: error
+
+  arch:
+    name: Build Arch package
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install packaging tools
+        run: pacman -Syu --noconfirm --needed git pacman-contrib
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build with makepkg
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          cp -r packaging/aur /home/builder/pkg
+          sed -i "s/^pkgver=.*/pkgver=$version/; s/^pkgrel=.*/pkgrel=1/" /home/builder/pkg/PKGBUILD
+          chown -R builder: /home/builder/pkg
+          # The build job already ran the tests.
+          su builder -c 'cd ~/pkg && updpkgsums && makepkg -s --noconfirm --nocheck'
+          mkdir dist
+          cp /home/builder/pkg/*.pkg.tar.zst /home/builder/pkg/PKGBUILD dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-arch
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [build, arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write release notes from commits since the previous tag
+        run: |
+          prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          {
+            echo "## Changes"
+            echo
+            git log --no-merges --format='- %s (%h)' "${prev:+$prev..}$GITHUB_REF_NAME"
+            if [ -n "$prev" ]; then
+              echo
+              echo "Full diff: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$GITHUB_REF_NAME"
+            fi
+          } > notes.md
+          cat notes.md
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cd ..
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "OmegaCommander $VERSION" \
+            --notes-file notes.md \
+            --verify-tag
+
+  crates-io:
+    name: Publish to crates.io
+    needs: release
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::notice::CARGO_REGISTRY_TOKEN is not set, skipping crates.io"
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+          cargo publish --locked

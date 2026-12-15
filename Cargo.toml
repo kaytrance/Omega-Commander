@@ -3,6 +3,20 @@ name = "omegacommander"
 version = "0.7.0"
 edition = "2024"
 license = "MIT"
+description = "Dual-pane desktop file manager"
+repository = "https://github.com/kaytrance/Omega-Commander"
+readme = "README.md"
+keywords = ["file-manager", "dual-pane", "commander", "egui"]
+categories = ["filesystem", "gui"]
+include = [
+    "/src",
+    "/tests/fixtures",
+    "/packaging/aur/omegacommander.desktop",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE",
+]
 
 [dependencies]
 bzip2 = "0.6"
@@ -23,3 +37,24 @@ zip = { version = "9", default-features = false, features = ["aes-crypto", "defl
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[package.metadata.deb]
+maintainer = "kaytrance <kaytrance@users.noreply.github.com>"
+license-file = ["LICENSE", "0"]
+section = "utils"
+extended-description = "Manage files in two panes, browse archives, and preview files."
+depends = "$auto, xdg-utils"
+assets = [
+    ["target/release/omegacommander", "usr/bin/", "755"],
+    ["packaging/aur/omegacommander.desktop", "usr/share/applications/", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/omegacommander", dest = "/usr/bin/omegacommander", mode = "755" },
+    { source = "packaging/aur/omegacommander.desktop", dest = "/usr/share/applications/omegacommander.desktop", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/omegacommander/LICENSE", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+xdg-utils = "*"
